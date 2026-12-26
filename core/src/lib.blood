@@ -1,6 +1,5 @@
-/// blood10do Phase 0 core. This is not an SNES emulator yet.
-/// The machine holds a 256x224 RGBA framebuffer, a host input bitmask, and a frame counter.
-/// `run_frame` paints a deterministic test pattern that moves with the frame counter and reacts to input.
+/// blood10do core. Phase 2 runs a scanline PPU, DMA/HDMA, and SNES I/O
+/// when a supported cartridge is loaded. With no ROM, the Phase 0 test canvas stays.
 namespace blood10do
 
 pub const WIDTH: u64 = 256
@@ -9,6 +8,8 @@ pub const FB_LEN: u64 = 256 * 224 * 4
 pub const AUDIO_FRAMES: u64 = 534
 pub const AUDIO_LEN: u64 = 534 * 2 * 2
 pub const SRAM_LEN: u64 = 2048
+pub const SCANLINES: u16 = 262
+pub const CYCLES_PER_LINE: u64 = 180
 
 /// Host bitmask. Bit 0 is B. This is the browser ABI, not the SNES $4218/$4219 layout.
 pub const BTN_B: u32 = 1
@@ -34,9 +35,12 @@ pub struct Machine {
     pub cart: Cart
     pub bus: Bus
     pub cpu: Cpu
+    pub running: bool
 }
 
 pub fn Machine.new() -> Machine {
+    let bus = Bus.snes()
+    bus.io.reset()
     Machine {
         fb: Vec.filled<u8>(FB_LEN, 0),
         audio: Vec.filled<u8>(AUDIO_LEN, 0),
@@ -45,22 +49,36 @@ pub fn Machine.new() -> Machine {
         frame: 0,
         rom_len: 0,
         cart: Cart.empty(),
-        bus: Bus.snes(),
+        bus,
         cpu: Cpu.new(),
+        running: false,
     }
 }
 
+priv fn Machine.reset_runtime(mut m: Machine) {
+    m.bus.cart = m.cart.clone()
+    m.bus.reset_snes()
+    m.bus.cart = m.cart.clone()
+    m.cpu = Cpu.new()
+    m.cpu.reset(mut m.bus)
+    m.bus.io.set_input(m.input)
+    m.running = m.cart.supported
+}
+
 /// Parse a local ROM image. Coprocessor carts load and stay flagged unsupported.
+/// A successful load resets CPU, PPU, DMA, I/O, and WRAM so a second local ROM
+/// can run without recreating the wasm module.
 pub fn Machine.load_rom(mut m: Machine, rom: [u8]) -> u32 {
     m.rom_len = rom.len()
+    m.running = false
     if rom.len() == 0 { return LOAD_EMPTY }
     m.cart = Cart.parse(rom)
-    m.bus.cart = m.cart.clone()
     if m.cart.sram.len() > 0 {
         m.sram = m.cart.sram.clone()
     } else {
         m.sram = Vec.filled<u8>(SRAM_LEN, 0)
     }
+    m.reset_runtime()
     if m.cart.coprocessor { return LOAD_COPROCESSOR }
     if !m.cart.loaded || m.cart.mapper == MAP_UNKNOWN { return LOAD_UNPARSED }
     LOAD_OK
@@ -68,6 +86,7 @@ pub fn Machine.load_rom(mut m: Machine, rom: [u8]) -> u32 {
 
 pub fn Machine.set_input(mut m: Machine, mask: u32) {
     m.input = mask
+    m.bus.io.set_input(mask)
 }
 
 @overflow(wrap)
@@ -87,9 +106,7 @@ priv fn put_pixel(mut fb: Vec<u8>, x: u64, y: u64, r: u8, g: u8, b: u8) {
     fb[i + 3] = 255
 }
 
-/// Paint one frame. The pattern is a function of (x, y, frame, input) only.
-@overflow(wrap)
-pub fn Machine.run_frame(mut m: Machine) {
+priv fn Machine.paint_test(mut m: Machine) {
     let t = m.frame.to_u32()
     let input = m.input
     let dx = if (input & BTN_RIGHT) != 0 { 2u32 } else if (input & BTN_LEFT) != 0 { 254u32 } else { 0u32 }
@@ -112,8 +129,6 @@ pub fn Machine.run_frame(mut m: Machine) {
         }
         y = y + 1
     }
-    // A 16x16 marker sits in the middle until the D-pad moves it. Face buttons
-    // paint a solid bar so a held key is visible on a single frame.
     let mx = if (input & BTN_LEFT) != 0 { 16u64 } else if (input & BTN_RIGHT) != 0 { 224u64 } else { 120u64 }
     let my = if (input & BTN_UP) != 0 { 16u64 } else if (input & BTN_DOWN) != 0 { 192u64 } else { 104u64 }
     let iy: u64 = 0
@@ -135,6 +150,94 @@ pub fn Machine.run_frame(mut m: Machine) {
             }
             by = by + 1
         }
+    }
+}
+
+priv fn Machine.sync_irq(mut m: Machine) {
+    if m.bus.io.nmi_wanted() {
+        m.cpu.nmi_pending = true
+        m.bus.io.ack_nmi()
+    }
+    if (m.bus.io.timeup & 0x80) != 0 && m.bus.io.irq_mode != 0 {
+        m.cpu.irq_pending = true
+    } else if m.bus.io.irq_mode == 0 {
+        m.cpu.irq_pending = false
+    }
+}
+
+priv fn Machine.check_timer(mut m: Machine, h: u16, v: u16) {
+    let mode = m.bus.io.irq_mode
+    if mode == 0 { return }
+    let hhit = h == m.bus.io.htime
+    let vhit = v == m.bus.io.vtime
+    let fire = if mode == 1 { hhit } else if mode == 2 { vhit && h == 0 } else { hhit && vhit }
+    if fire {
+        m.bus.io.timeup = m.bus.io.timeup | 0x80
+        m.cpu.irq_pending = true
+    }
+}
+
+@overflow(wrap)
+priv fn Machine.run_cpu_line(mut m: Machine, v: u16) {
+    let start = m.cpu.cycles
+    let h: u16 = 0
+    m.bus.io.hblank = false
+    m.bus.ppu.set_counters(h, v)
+    while (m.cpu.cycles - start) < CYCLES_PER_LINE {
+        m.sync_irq()
+        m.cpu.step(mut m.bus)
+        h = h + 1
+        if h == 274 { m.bus.io.hblank = true }
+        m.bus.ppu.set_counters(h, v)
+        m.check_timer(h, v)
+        if m.cpu.stopped { break }
+    }
+    m.bus.io.hblank = true
+}
+
+@overflow(wrap)
+priv fn Machine.run_snes_frame(mut m: Machine) {
+    m.bus.io.set_input(m.input)
+    m.bus.ppu.range_over = false
+    m.bus.ppu.time_over = false
+    m.bus.io.end_vblank()
+    m.bus.hdma_init()
+    let v: u16 = 0
+    while v < SCANLINES {
+        if v == 0 {
+            m.run_cpu_line(v)
+            m.bus.hdma_scanline()
+        } else if v >= 1 && v <= 224 {
+            m.run_cpu_line(v)
+            m.fb = m.bus.ppu.render_scanline(v.to_u64() - 1, move m.fb)
+            m.bus.hdma_scanline()
+        } else if v == 225 {
+            m.bus.io.begin_vblank()
+            m.sync_irq()
+            m.run_cpu_line(v)
+            if (m.bus.io.nmitimen & 1) != 0 {
+                m.bus.io.auto_read()
+            }
+        } else {
+            if v == 261 { m.bus.io.end_vblank() }
+            m.run_cpu_line(v)
+        }
+        v = v + 1
+    }
+    m.bus.ppu.field = !m.bus.ppu.field
+    if m.cart.sram.len() > 0 {
+        m.sram = m.bus.cart.sram.clone()
+        m.cart.sram = m.bus.cart.sram.clone()
+    }
+}
+
+/// Advance one frame. A supported ROM runs 262 NTSC scanlines and writes the
+/// real PPU framebuffer. Otherwise the Phase 0 test canvas is painted.
+pub fn Machine.run_frame(mut m: Machine) {
+    if m.running {
+        m.run_snes_frame()
+    } else {
+        m.paint_test()
     }
     m.frame = wrap_add_u64(m.frame, 1)
 }

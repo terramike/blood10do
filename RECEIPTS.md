@@ -230,3 +230,130 @@ Local ROM held in wasm memory only: phase1.sfc. Title: PHASE1 TEST CART. Mapper:
 - A physical gamepad.
 - GitHub Pages or a SanguineOS embed.
 
+# blood10do Phase 2 receipts
+
+Date: 2026-12-26. VM: Linux x86_64.
+
+Blood 0.0.23 was installed from `blood-0.0.23-linux-x86_64.tar.gz`. `sha256sum -c` reported `OK` against that release's `SHA256SUMS.txt`. The archive SHA-256 was `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`. `SHA256SUMS.txt` itself hashed to `94ebc7de3960f5c4b0279d58216e9520788a4a682a566a12838d08e8ea55ffbb`. `lld-18` was installed with apt, and `wasm-ld` was linked to `wasm-ld-18`.
+
+No build output below is invented. Every block is a command that ran on this VM.
+
+## Toolchain
+
+```
+blood --version
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+
+wasm-ld --version
+Ubuntu LLD 18.1.3
+```
+
+## Blood check, test, lint
+
+```
+blood check core
+ok: check
+
+blood check web
+ok: check
+
+blood check sst
+ok: check
+
+blood test core
+ok listed=0 picked=47 executed=13 passed=47 failed=0 skipped=0 refused=0 cached=34
+
+blood lint core web sst
+ok: 0 lint findings
+```
+
+The 47 core tests are the Phase 1 set plus PPU memory and Mode 1 render checks, DMA/HDMA, multiply/divide, NMI flag clear, auto-joypad and manual strobe, the APU IPL stub, and synthetic homebrew frames for Mode 0, Mode 1, sprites, Mode 7, and joypad scroll.
+
+## Wasm build
+
+```
+./tools/build.sh
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+ok: check
+ok: check
+ok: built blood10do.web -> build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+wrote host/blood10do.wasm (116399 bytes)
+```
+
+```
+python3 tools/check_wasm_imports.py build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+
+wc -c build/blood10do.wasm
+116399 build/blood10do.wasm
+
+node --check host/main.js
+# exit 0, no output
+
+node tools/smoke.mjs
+{"imports":0,"framebuffer_len":229376,"audio_len":2136,"sram_len":2048,"first_pixel":[0,0,2,255]}
+```
+
+The smoke still loads a four-byte dummy. That image is unparsed, so the Phase 0 test canvas remains and the first pixel stays `[0,0,2,255]`.
+
+## Homebrew frame
+
+A 32 KiB original LoROM, `phase2-homebrew.sfc`, was generated outside the git tree. It sets Mode 1, uploads a 4-pixel red / 4-pixel black tile, and enables the display.
+
+```
+node tools/run_rom_frames.mjs /tmp/phase2-homebrew.sfc 8 0
+{"rom":"phase2-homebrew.sfc","load":0,"frames":8,"hash":"1b47ef8c7e033463579f70c2c95833b2dde90dfddb379879353840b29dffa21d","nonzero_pixels":28672,"first_pixel":[255,0,0,255]}
+```
+
+## snes-test-roms sample
+
+`undisbeliever/snes-test-roms` was checked out at commit `ac6ef8006809c0ff5dabc8ff137a4623967697fe`. The repository is Zlib licensed. No ROM from that tree is committed here. Resources were built with Pillow 13.0.0. ROMs were assembled with the pinned `bass-untech` submodule at `9db6088a378061afc7b82f50997a5b9a1d951175`.
+
+Each ROM ran 30 frames through the wasm module:
+
+```
+node tools/run_rom_frames.mjs .../textbuffer-hello-world.sfc 30 0
+{"rom":"textbuffer-hello-world.sfc","load":0,"frames":30,"hash":"89ab590f7f0b893cabc35dee47875d6bd96bac39a47aa9f458bcdf03e11e924e","nonzero_pixels":311,"first_pixel":[0,0,0,255]}
+
+node tools/run_rom_frames.mjs .../vram-writes-without-dma.sfc 30 0
+{"rom":"vram-writes-without-dma.sfc","load":0,"frames":30,"hash":"ddf6e6cda524871f0f7eca4545dfc4f70fee932bdfd223e68d6b9ba9bc56c259","nonzero_pixels":151,"first_pixel":[0,0,0,255]}
+
+node tools/run_rom_frames.mjs .../hdma-to-cgram.sfc 30 0
+{"rom":"hdma-to-cgram.sfc","load":0,"frames":30,"hash":"3ef90832f4d6c4d15e1a2391681f87c1547f90f174b100adf39c4e1000bfa897","nonzero_pixels":16384,"first_pixel":[0,0,0,255]}
+
+node tools/run_rom_frames.mjs .../inidisp_brightness_0.sfc 30 0
+{"rom":"inidisp_brightness_0.sfc","load":0,"frames":30,"hash":"f07f9de0f87fd1fe5a0422b2be825c0cec5e7cec03b5744220152dd41deb5bad","nonzero_pixels":0,"first_pixel":[0,0,0,255]}
+```
+
+Visual inspection of those frames:
+
+- `textbuffer-hello-world` showed `001C Hello World!` in white on black.
+- `vram-writes-without-dma` showed `HELLO WORLD` in white on black.
+- `hdma-to-cgram` showed a blue band and `Hello World!`.
+- `inidisp_brightness_0` was a black frame, which matches brightness 0.
+
+These are sample renders. They were not compared pixel-for-pixel against a second emulator. A full `make roms` of the test suite was not run.
+
+## Browser pass
+
+A local `python3 -m http.server --directory host 8080` served the page. Headed Chrome loaded `http://127.0.0.1:8080/`. Before a ROM was chosen, the canvas showed the Phase 0 test pattern. Loading `/tmp/phase2-homebrew.sfc` produced this status line:
+
+```
+Local ROM held in wasm memory only: phase2-homebrew.sfc. Title: PHASE2 HOMEBREW. Mapper: LoROM. Raw size: 32768. ROM size: 32768. SMC header stripped: no. supported mapper. Load code 0. Running the scanline PPU.
+```
+
+The canvas then showed static red and black vertical stripes, 4 pixels wide, matching the homebrew tile.
+
+## What this does not verify
+
+- Cycle-accurate PPU, DMA, or CPU timing.
+- A pixel oracle compare against LakeSnes or hardware captures.
+- The full `snes-test-roms` set, including ROMs that need resources this sample did not assemble.
+- SPC700, DSP, or audible output. The APU ports are a temporary IPL handshake stub.
+- Modes 5 and 6 at 512-pixel width. Those modes are drawn into the 256-wide framebuffer.
+- Offset-per-tile, mosaic, and interlace are present only as partial register behavior.
+- A physical gamepad.
+- GitHub Pages or a SanguineOS embed.
+
+

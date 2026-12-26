@@ -1,5 +1,5 @@
 /// CPU bus. Flat 16 MiB RAM is for SingleStepTests/65816.
-/// The SNES map is WRAM + cartridge + I/O stubs for Phase 1.
+/// The SNES map is WRAM + cartridge + PPU/DMA/CPU I/O.
 namespace blood10do
 
 pub const BUS_FLAT: u8 = 0
@@ -14,6 +14,9 @@ pub struct Bus {
     pub cart: Cart
     pub open_bus: u8
     pub wram_addr: u32
+    pub ppu: Ppu
+    pub dma: Dma
+    pub io: Io
 }
 
 pub fn Bus.flat() -> Bus {
@@ -24,6 +27,9 @@ pub fn Bus.flat() -> Bus {
         cart: Cart.empty(),
         open_bus: 0,
         wram_addr: 0,
+        ppu: Ppu.new(),
+        dma: Dma.new(),
+        io: Io.new(),
     }
 }
 
@@ -35,6 +41,9 @@ pub fn Bus.snes() -> Bus {
         cart: Cart.empty(),
         open_bus: 0,
         wram_addr: 0,
+        ppu: Ppu.new(),
+        dma: Dma.new(),
+        io: Io.new(),
     }
 }
 
@@ -64,6 +73,90 @@ priv fn snes_is_io(addr: u32) -> bool {
     (bank <= 0x3f || (bank >= 0x80 && bank <= 0xbf)) && off >= 0x2000 && off <= 0x5fff
 }
 
+priv fn Bus.wram_port_read(mut b: Bus) -> u8 {
+    let i = (b.wram_addr & 0x1ffff).to_u64()
+    let v = if i < b.wram.len() { b.wram[i] } else { 0 }
+    b.wram_addr = (b.wram_addr + 1) & 0x1ffff
+    v
+}
+
+priv fn Bus.wram_port_write(mut b: Bus, val: u8) {
+    let i = (b.wram_addr & 0x1ffff).to_u64()
+    if i < b.wram.len() { b.wram[i] = val }
+    b.wram_addr = (b.wram_addr + 1) & 0x1ffff
+}
+
+/// Peripheral B-bus read used by DMA. Address is $2100-$21FF.
+pub fn Bus.read_b(mut b: Bus, addr: u16) -> u8 {
+    let off = addr & 0xff
+    if off <= 0x3f {
+        b.ppu.read(0x2100 | off)
+    } else if off >= 0x40 && off <= 0x7f {
+        b.io.read(0x2100 | off, b.open_bus)
+    } else if off == 0x80 {
+        b.wram_port_read()
+    } else {
+        b.open_bus
+    }
+}
+
+pub fn Bus.write_b(mut b: Bus, addr: u16, val: u8) {
+    let off = addr & 0xff
+    if off <= 0x3f {
+        b.ppu.write(0x2100 | off, val)
+    } else if off >= 0x40 && off <= 0x7f {
+        b.io.write(0x2100 | off, val)
+    } else if off == 0x80 {
+        b.wram_port_write(val)
+    }
+}
+
+priv fn Bus.io_read(mut b: Bus, off: u32) -> u8 {
+    if off >= 0x2100 && off <= 0x213f {
+        b.ppu.read(off.to_u16())
+    } else if off >= 0x2140 && off <= 0x2183 {
+        if off == 0x2180 { b.wram_port_read() }
+        else if off >= 0x2181 { b.open_bus }
+        else { b.io.read(off.to_u16(), b.open_bus) }
+    } else if off == 0x4016 || off == 0x4017 {
+        b.io.read(off.to_u16(), b.open_bus)
+    } else if off >= 0x4200 && off <= 0x421f {
+        b.io.read(off.to_u16(), b.open_bus)
+    } else if off >= 0x4300 && off <= 0x437f {
+        b.dma.read(off.to_u16())
+    } else {
+        b.open_bus
+    }
+}
+
+priv fn Bus.io_write(mut b: Bus, off: u32, val: u8) {
+    if off >= 0x2100 && off <= 0x213f {
+        b.ppu.write(off.to_u16(), val)
+    } else if off >= 0x2140 && off <= 0x217f {
+        b.io.write(off.to_u16(), val)
+    } else if off == 0x2180 {
+        b.wram_port_write(val)
+    } else if off == 0x2181 {
+        b.wram_addr = (b.wram_addr & 0x1ff00) | val.to_u32()
+    } else if off == 0x2182 {
+        b.wram_addr = (b.wram_addr & 0x100ff) | (val.to_u32() << 8)
+    } else if off == 0x2183 {
+        b.wram_addr = (b.wram_addr & 0x0ffff) | ((val.to_u32() & 1) << 16)
+    } else if off == 0x4016 {
+        b.io.write(off.to_u16(), val)
+    } else if off >= 0x4200 && off <= 0x420d {
+        if off == 0x420b {
+            b.run_dma(val)
+        } else if off == 0x420c {
+            b.dma.hdmaen = val
+        } else {
+            b.io.write(off.to_u16(), val)
+        }
+    } else if off >= 0x4300 && off <= 0x437f {
+        b.dma.write(off.to_u16(), val)
+    }
+}
+
 pub fn Bus.read(mut b: Bus, addr: u32) -> u8 {
     let a = addr & 0xffffff
     if b.kind == BUS_FLAT {
@@ -82,17 +175,9 @@ pub fn Bus.read(mut b: Bus, addr: u32) -> u8 {
         }
     }
     if snes_is_io(a) {
-        // Phase 1 I/O stubs: open bus. WRAM data port $2180 is live.
-        let off = off_of(a)
-        if off == 0x2180 {
-            let i = (b.wram_addr & 0x1ffff).to_u64()
-            if i < b.wram.len() {
-                b.open_bus = b.wram[i]
-                b.wram_addr = (b.wram_addr + 1) & 0x1ffff
-                return b.open_bus
-            }
-        }
-        return b.open_bus
+        let v = b.io_read(off_of(a))
+        b.open_bus = v
+        return v
     }
     let hit = b.cart.read(a)
     if hit is .Some(v) {
@@ -116,16 +201,7 @@ pub fn Bus.write(mut b: Bus, addr: u32, val: u8) {
         return
     }
     if snes_is_io(a) {
-        let off = off_of(a)
-        if off == 0x2180 {
-            let i = (b.wram_addr & 0x1ffff).to_u64()
-            if i < b.wram.len() { b.wram[i] = val }
-            b.wram_addr = (b.wram_addr + 1) & 0x1ffff
-            return
-        }
-        if off == 0x2181 { b.wram_addr = (b.wram_addr & 0x1ff00) | val.to_u32(); return }
-        if off == 0x2182 { b.wram_addr = (b.wram_addr & 0x100ff) | (val.to_u32() << 8); return }
-        if off == 0x2183 { b.wram_addr = (b.wram_addr & 0x0ffff) | ((val.to_u32() & 1) << 16); return }
+        b.io_write(off_of(a), val)
         return
     }
     let _ = b.cart.write(a, val)
@@ -155,4 +231,16 @@ pub fn Bus.peek(b: Bus, addr: u32) -> u8 {
     let hit = b.cart.read(a)
     if hit is .Some(v) { return v }
     0
+}
+
+pub fn Bus.reset_snes(mut b: Bus) {
+    b.wram = Vec.filled<u8>(WRAM_LEN, 0)
+    b.open_bus = 0
+    b.wram_addr = 0
+    b.ppu = Ppu.new()
+    b.dma = Dma.new()
+    let input = b.io.input
+    b.io = Io.new()
+    b.io.reset()
+    b.io.input = input
 }

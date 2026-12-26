@@ -1,0 +1,960 @@
+/// Clean-room SNES PPU.
+/// Sources: SNESdev wiki PPU registers, Backgrounds, Tiles, Tilemaps, Sprites,
+/// Windows, Color math; fullsnes PPU notes. No emulator source was copied.
+namespace blood10do
+
+pub const VRAM_LEN: u64 = 64 * 1024
+pub const CGRAM_LEN: u64 = 512
+pub const OAM_LEN: u64 = 544
+
+pub struct Ppu {
+    pub vram: Vec<u8>
+    pub cgram: Vec<u8>
+    pub oam: Vec<u8>
+    pub inidisp: u8
+    pub objsel: u8
+    pub oamaddl: u8
+    pub oamaddh: u8
+    pub oam_addr: u16
+    pub oam_latch: u8
+    pub bgmode: u8
+    pub mosaic: u8
+    pub bgsc: Vec<u8>
+    pub bg12nba: u8
+    pub bg34nba: u8
+    pub bg_hofs: Vec<u16>
+    pub bg_vofs: Vec<u16>
+    pub bgofs_latch: u8
+    pub bghofs_latch: u8
+    pub vmain: u8
+    pub vmadd: u16
+    pub vram_latch: u16
+    pub m7sel: u8
+    pub m7a: u16
+    pub m7b: u16
+    pub m7c: u16
+    pub m7d: u16
+    pub m7x: u16
+    pub m7y: u16
+    pub m7_latch: u8
+    pub m7b_byte: u8
+    pub cgadd: u8
+    pub cgram_byte: u8
+    pub cgram_latch: u8
+    pub w12sel: u8
+    pub w34sel: u8
+    pub wobjsel: u8
+    pub wh0: u8
+    pub wh1: u8
+    pub wh2: u8
+    pub wh3: u8
+    pub wbglog: u8
+    pub wobjlog: u8
+    pub tm: u8
+    pub ts: u8
+    pub tmw: u8
+    pub tsw: u8
+    pub cgwsel: u8
+    pub cgadsub: u8
+    pub coldata_r: u8
+    pub coldata_g: u8
+    pub coldata_b: u8
+    pub setini: u8
+    pub mpy: u32
+    pub ophct: u16
+    pub opvct: u16
+    pub ophct_byte: u8
+    pub opvct_byte: u8
+    pub hv_latched: bool
+    pub range_over: bool
+    pub time_over: bool
+    pub field: bool
+    pub hcounter: u16
+    pub vcounter: u16
+    pub open_bus: u8
+}
+
+pub fn Ppu.new() -> Ppu {
+    Ppu {
+        vram: Vec.filled<u8>(VRAM_LEN, 0),
+        cgram: Vec.filled<u8>(CGRAM_LEN, 0),
+        oam: Vec.filled<u8>(OAM_LEN, 0),
+        inidisp: 0x80,
+        objsel: 0,
+        oamaddl: 0,
+        oamaddh: 0,
+        oam_addr: 0,
+        oam_latch: 0,
+        bgmode: 0,
+        mosaic: 0,
+        bgsc: Vec.filled<u8>(4, 0),
+        bg12nba: 0,
+        bg34nba: 0,
+        bg_hofs: Vec.filled<u16>(4, 0),
+        bg_vofs: Vec.filled<u16>(4, 0),
+        bgofs_latch: 0,
+        bghofs_latch: 0,
+        vmain: 0,
+        vmadd: 0,
+        vram_latch: 0,
+        m7sel: 0,
+        m7a: 0,
+        m7b: 0,
+        m7c: 0,
+        m7d: 0,
+        m7x: 0,
+        m7y: 0,
+        m7_latch: 0,
+        m7b_byte: 0,
+        cgadd: 0,
+        cgram_byte: 0,
+        cgram_latch: 0,
+        w12sel: 0,
+        w34sel: 0,
+        wobjsel: 0,
+        wh0: 0,
+        wh1: 0,
+        wh2: 0,
+        wh3: 0,
+        wbglog: 0,
+        wobjlog: 0,
+        tm: 0,
+        ts: 0,
+        tmw: 0,
+        tsw: 0,
+        cgwsel: 0,
+        cgadsub: 0,
+        coldata_r: 0,
+        coldata_g: 0,
+        coldata_b: 0,
+        setini: 0,
+        mpy: 0,
+        ophct: 0,
+        opvct: 0,
+        ophct_byte: 0,
+        opvct_byte: 0,
+        hv_latched: false,
+        range_over: false,
+        time_over: false,
+        field: false,
+        hcounter: 0,
+        vcounter: 0,
+        open_bus: 0,
+    }
+}
+
+pub fn Ppu.reset(mut p: Ppu) {
+    p.inidisp = 0x80
+    p.objsel = 0
+    p.oamaddl = 0
+    p.oamaddh = 0
+    p.oam_addr = 0
+    p.bgmode = 0
+    p.mosaic = 0
+    p.vmain = 0
+    p.vmadd = 0
+    p.tm = 0
+    p.ts = 0
+    p.range_over = false
+    p.time_over = false
+    p.vcounter = 0
+    p.hcounter = 0
+    p.field = false
+}
+
+@overflow(wrap)
+priv fn add_u16w(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn add_u32w(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn mul_u32w(a: u32, b: u32) -> u32 { a * b }
+
+priv fn vram_byte(p: Ppu, addr: u32) -> u8 {
+    let i = (addr & 0xffff).to_u64()
+    if i < p.vram.len() { p.vram[i] } else { 0 }
+}
+
+priv fn vram_word(p: Ppu, word: u16) -> u16 {
+    let a = ((word & 0x7fff).to_u32()) << 1
+    vram_byte(p, a).to_u16() | (vram_byte(p, a + 1).to_u16() << 8)
+}
+
+priv fn vram_set_byte(mut p: Ppu, addr: u32, val: u8) {
+    let i = (addr & 0xffff).to_u64()
+    if i < p.vram.len() { p.vram[i] = val }
+}
+
+priv fn remap_vmadd(p: Ppu) -> u16 {
+    let a = p.vmadd & 0x7fff
+    let r = (p.vmain >> 2) & 3
+    if r == 1 {
+        ((a & 0xff00) | ((a & 0x001f) << 3) | ((a >> 5) & 7))
+    } else if r == 2 {
+        ((a & 0xfe00) | ((a & 0x003f) << 3) | ((a >> 6) & 7))
+    } else if r == 3 {
+        ((a & 0xfc00) | ((a & 0x007f) << 3) | ((a >> 7) & 7))
+    } else {
+        a
+    }
+}
+
+priv fn vram_step(p: Ppu) -> u16 {
+    let ii = p.vmain & 3
+    if ii == 1 { 32 } else if ii == 2 || ii == 3 { 128 } else { 1 }
+}
+
+priv fn vram_prefetch(mut p: Ppu) {
+    p.vram_latch = vram_word(p, remap_vmadd(p))
+}
+
+priv fn cgram_color(p: Ppu, index: u16) -> u16 {
+    let i = ((index & 0xff).to_u64()) * 2
+    if i + 1 >= p.cgram.len() { return 0 }
+    p.cgram[i].to_u16() | ((p.cgram[i + 1].to_u16() & 0x7f) << 8)
+}
+
+priv fn signed13(v: u16) -> i32 {
+    let x = (v & 0x1fff).to_i32()
+    if (v & 0x1000) != 0 { x - 0x2000 } else { x }
+}
+
+priv fn signed16(v: u16) -> i32 {
+    let x = v.to_i32()
+    if (v & 0x8000) != 0 { x - 0x10000 } else { x }
+}
+
+priv fn signed8(v: u8) -> i32 {
+    let x = v.to_i32()
+    if (v & 0x80) != 0 { x - 256 } else { x }
+}
+
+priv fn Ppu.update_mpy(mut p: Ppu) {
+    let prod = signed16(p.m7a) * signed8(p.m7b_byte)
+    p.mpy = prod.to_u32() & 0xffffff
+}
+
+priv fn mode7_write(mut p: Ppu, which: u8, val: u8) {
+    let word = (val.to_u16() << 8) | p.m7_latch.to_u16()
+    p.m7_latch = val
+    if which == 0 { p.m7a = word; p.update_mpy() }
+    else if which == 1 { p.m7b = word; p.m7b_byte = val; p.update_mpy() }
+    else if which == 2 { p.m7c = word }
+    else if which == 3 { p.m7d = word }
+    else if which == 4 { p.m7x = word }
+    else if which == 5 { p.m7y = word }
+    else if which == 6 { p.bg_hofs[0] = word }
+    else { p.bg_vofs[0] = word }
+}
+
+priv fn bg_hofs_write(mut p: Ppu, bg: u64, val: u8) {
+    let v = (val.to_u16() << 8) | ((p.bgofs_latch.to_u16()) & 0xfff8) | ((p.bghofs_latch.to_u16()) & 7)
+    p.bg_hofs[bg] = v & 0x3ff
+    p.bgofs_latch = val
+    p.bghofs_latch = val
+}
+
+priv fn bg_vofs_write(mut p: Ppu, bg: u64, val: u8) {
+    p.bg_vofs[bg] = ((val.to_u16() << 8) | p.bgofs_latch.to_u16()) & 0x3ff
+    p.bgofs_latch = val
+}
+
+@overflow(wrap)
+pub fn Ppu.write(mut p: Ppu, addr: u16, val: u8) {
+    let a = addr & 0x3f
+    p.open_bus = val
+    if a == 0x00 { p.inidisp = val }
+    else if a == 0x01 { p.objsel = val }
+    else if a == 0x02 {
+        p.oamaddl = val
+        p.oam_addr = (((p.oamaddh.to_u16() & 1) << 8) | val.to_u16()) << 1
+    } else if a == 0x03 {
+        p.oamaddh = val
+        p.oam_addr = (((val.to_u16() & 1) << 8) | p.oamaddl.to_u16()) << 1
+    } else if a == 0x04 {
+        if p.oam_addr < 0x200 {
+            if (p.oam_addr & 1) == 0 {
+                p.oam_latch = val
+            } else {
+                let i = (p.oam_addr - 1).to_u64()
+                if i + 1 < 512 {
+                    p.oam[i] = p.oam_latch
+                    p.oam[i + 1] = val
+                }
+            }
+        } else {
+            let i = 0x200 + (p.oam_addr & 0x1f)
+            if i.to_u64() < p.oam.len() { p.oam[i.to_u64()] = val }
+        }
+        p.oam_addr = (p.oam_addr + 1) & 0x3ff
+    } else if a == 0x05 { p.bgmode = val }
+    else if a == 0x06 { p.mosaic = val }
+    else if a >= 0x07 && a <= 0x0a { p.bgsc[(a - 0x07).to_u64()] = val }
+    else if a == 0x0b { p.bg12nba = val }
+    else if a == 0x0c { p.bg34nba = val }
+    else if a == 0x0d {
+        bg_hofs_write(mut p, 0, val)
+        mode7_write(mut p, 6, val)
+    } else if a == 0x0e {
+        bg_vofs_write(mut p, 0, val)
+        mode7_write(mut p, 7, val)
+    } else if a == 0x0f { bg_hofs_write(mut p, 1, val) }
+    else if a == 0x10 { bg_vofs_write(mut p, 1, val) }
+    else if a == 0x11 { bg_hofs_write(mut p, 2, val) }
+    else if a == 0x12 { bg_vofs_write(mut p, 2, val) }
+    else if a == 0x13 { bg_hofs_write(mut p, 3, val) }
+    else if a == 0x14 { bg_vofs_write(mut p, 3, val) }
+    else if a == 0x15 { p.vmain = val }
+    else if a == 0x16 {
+        p.vmadd = (p.vmadd & 0xff00) | val.to_u16()
+        vram_prefetch(mut p)
+    } else if a == 0x17 {
+        p.vmadd = (p.vmadd & 0x00ff) | (val.to_u16() << 8)
+        vram_prefetch(mut p)
+    } else if a == 0x18 {
+        let wa = remap_vmadd(p)
+        vram_set_byte(mut p, (wa.to_u32()) << 1, val)
+        if (p.vmain & 0x80) == 0 { p.vmadd = add_u16w(p.vmadd, vram_step(p)) }
+    } else if a == 0x19 {
+        let wa = remap_vmadd(p)
+        vram_set_byte(mut p, ((wa.to_u32()) << 1) + 1, val)
+        if (p.vmain & 0x80) != 0 { p.vmadd = add_u16w(p.vmadd, vram_step(p)) }
+    } else if a == 0x1a { p.m7sel = val }
+    else if a == 0x1b { mode7_write(mut p, 0, val) }
+    else if a == 0x1c { mode7_write(mut p, 1, val) }
+    else if a == 0x1d { mode7_write(mut p, 2, val) }
+    else if a == 0x1e { mode7_write(mut p, 3, val) }
+    else if a == 0x1f { mode7_write(mut p, 4, val) }
+    else if a == 0x20 { mode7_write(mut p, 5, val) }
+    else if a == 0x21 {
+        p.cgadd = val
+        p.cgram_byte = 0
+    } else if a == 0x22 {
+        if p.cgram_byte == 0 {
+            p.cgram_latch = val
+            p.cgram_byte = 1
+        } else {
+            let i = (p.cgadd.to_u64()) * 2
+            if i + 1 < p.cgram.len() {
+                p.cgram[i] = p.cgram_latch
+                p.cgram[i + 1] = val & 0x7f
+            }
+            p.cgadd = p.cgadd + 1
+            p.cgram_byte = 0
+        }
+    } else if a == 0x23 { p.w12sel = val }
+    else if a == 0x24 { p.w34sel = val }
+    else if a == 0x25 { p.wobjsel = val }
+    else if a == 0x26 { p.wh0 = val }
+    else if a == 0x27 { p.wh1 = val }
+    else if a == 0x28 { p.wh2 = val }
+    else if a == 0x29 { p.wh3 = val }
+    else if a == 0x2a { p.wbglog = val }
+    else if a == 0x2b { p.wobjlog = val }
+    else if a == 0x2c { p.tm = val }
+    else if a == 0x2d { p.ts = val }
+    else if a == 0x2e { p.tmw = val }
+    else if a == 0x2f { p.tsw = val }
+    else if a == 0x30 { p.cgwsel = val }
+    else if a == 0x31 { p.cgadsub = val }
+    else if a == 0x32 {
+        let c = val & 0x1f
+        if (val & 0x20) != 0 { p.coldata_r = c }
+        if (val & 0x40) != 0 { p.coldata_g = c }
+        if (val & 0x80) != 0 { p.coldata_b = c }
+    } else if a == 0x33 { p.setini = val }
+}
+
+@overflow(wrap)
+pub fn Ppu.read(mut p: Ppu, addr: u16) -> u8 {
+    let a = addr & 0x3f
+    let v = p.open_bus
+    if a == 0x34 { v = p.mpy.to_u8() }
+    else if a == 0x35 { v = (p.mpy >> 8).to_u8() }
+    else if a == 0x36 { v = (p.mpy >> 16).to_u8() }
+    else if a == 0x37 { v = p.open_bus; p.latch_hv() }
+    else if a == 0x38 {
+        let i = p.oam_addr.to_u64()
+        v = if i < p.oam.len() { p.oam[i] } else { 0 }
+        p.oam_addr = (p.oam_addr + 1) & 0x3ff
+    } else if a == 0x39 {
+        v = p.vram_latch.to_u8()
+        if (p.vmain & 0x80) == 0 {
+            vram_prefetch(mut p)
+            p.vmadd = add_u16w(p.vmadd, vram_step(p))
+        }
+    } else if a == 0x3a {
+        v = (p.vram_latch >> 8).to_u8()
+        if (p.vmain & 0x80) != 0 {
+            vram_prefetch(mut p)
+            p.vmadd = add_u16w(p.vmadd, vram_step(p))
+        }
+    } else if a == 0x3b {
+        let i = (p.cgadd.to_u64()) * 2
+        if p.cgram_byte == 0 {
+            v = if i < p.cgram.len() { p.cgram[i] } else { 0 }
+            p.cgram_byte = 1
+        } else {
+            v = if i + 1 < p.cgram.len() { p.cgram[i + 1] & 0x7f } else { 0 }
+            p.cgadd = p.cgadd + 1
+            p.cgram_byte = 0
+        }
+    } else if a == 0x3c {
+        if p.ophct_byte == 0 {
+            v = p.ophct.to_u8()
+            p.ophct_byte = 1
+        } else {
+            v = ((p.ophct >> 8) & 1).to_u8()
+            p.ophct_byte = 0
+        }
+    } else if a == 0x3d {
+        if p.opvct_byte == 0 {
+            v = p.opvct.to_u8()
+            p.opvct_byte = 1
+        } else {
+            v = ((p.opvct >> 8) & 1).to_u8()
+            p.opvct_byte = 0
+        }
+    } else if a == 0x3e {
+        v = 0x01
+        if p.range_over { v = v | 0x40 }
+        if p.time_over { v = v | 0x80 }
+    } else if a == 0x3f {
+        v = 0x03
+        if p.hv_latched { v = v | 0x40 }
+        if p.field { v = v | 0x80 }
+        p.hv_latched = false
+        p.ophct_byte = 0
+        p.opvct_byte = 0
+    }
+    p.open_bus = v
+    v
+}
+
+pub fn Ppu.latch_hv(mut p: Ppu) {
+    p.ophct = p.hcounter
+    p.opvct = p.vcounter
+    p.hv_latched = true
+}
+
+pub fn Ppu.set_counters(mut p: Ppu, h: u16, v: u16) {
+    p.hcounter = h
+    p.vcounter = v
+}
+
+priv fn window_bit(p: Ppu, x: u16, sel: u8, shift: u8) -> bool {
+    let inv1 = ((sel >> shift) & 1) != 0
+    let en1 = ((sel >> (shift + 1)) & 1) != 0
+    let inv2 = ((sel >> (shift + 2)) & 1) != 0
+    let en2 = ((sel >> (shift + 3)) & 1) != 0
+    let w1 = false
+    let w2 = false
+    if en1 {
+        let inside = x >= p.wh0.to_u16() && x <= p.wh1.to_u16() && p.wh0 <= p.wh1
+        w1 = if inv1 { !inside } else { inside }
+    }
+    if en2 {
+        let inside = x >= p.wh2.to_u16() && x <= p.wh3.to_u16() && p.wh2 <= p.wh3
+        w2 = if inv2 { !inside } else { inside }
+    }
+    if en1 && en2 {
+        w1 || w2
+    } else if en1 {
+        w1
+    } else if en2 {
+        w2
+    } else {
+        false
+    }
+}
+
+priv fn window_logic(a: bool, b: bool, both: bool, logic: u8) -> bool {
+    if !both { return a || b }
+    if logic == 0 { a || b }
+    else if logic == 1 { a && b }
+    else if logic == 2 { a != b }
+    else { a == b }
+}
+
+priv fn layer_window(p: Ppu, x: u16, layer: u8) -> bool {
+    if layer < 4 {
+        let sel = if layer < 2 { p.w12sel } else { p.w34sel }
+        let shift = if (layer & 1) == 0 { 0u8 } else { 4u8 }
+        let inv1 = ((sel >> shift) & 1) != 0
+        let en1 = ((sel >> (shift + 1)) & 1) != 0
+        let inv2 = ((sel >> (shift + 2)) & 1) != 0
+        let en2 = ((sel >> (shift + 3)) & 1) != 0
+        let w1 = false
+        let w2 = false
+        if en1 {
+            let inside = p.wh0 <= p.wh1 && x >= p.wh0.to_u16() && x <= p.wh1.to_u16()
+            w1 = if inv1 { !inside } else { inside }
+            if p.wh0 > p.wh1 { w1 = inv1 }
+        }
+        if en2 {
+            let inside = p.wh2 <= p.wh3 && x >= p.wh2.to_u16() && x <= p.wh3.to_u16()
+            w2 = if inv2 { !inside } else { inside }
+            if p.wh2 > p.wh3 { w2 = inv2 }
+        }
+        let logic = (p.wbglog >> (layer * 2)) & 3
+        window_logic(w1, w2, en1 && en2, logic)
+    } else if layer == 4 {
+        let sel = p.wobjsel
+        let inv1 = (sel & 1) != 0
+        let en1 = (sel & 2) != 0
+        let inv2 = (sel & 4) != 0
+        let en2 = (sel & 8) != 0
+        let w1 = false
+        let w2 = false
+        if en1 {
+            let inside = p.wh0 <= p.wh1 && x >= p.wh0.to_u16() && x <= p.wh1.to_u16()
+            w1 = if inv1 { !inside } else { inside }
+            if p.wh0 > p.wh1 { w1 = inv1 }
+        }
+        if en2 {
+            let inside = p.wh2 <= p.wh3 && x >= p.wh2.to_u16() && x <= p.wh3.to_u16()
+            w2 = if inv2 { !inside } else { inside }
+            if p.wh2 > p.wh3 { w2 = inv2 }
+        }
+        window_logic(w1, w2, en1 && en2, p.wobjlog & 3)
+    } else {
+        let sel = p.wobjsel
+        let inv1 = (sel & 0x10) != 0
+        let en1 = (sel & 0x20) != 0
+        let inv2 = (sel & 0x40) != 0
+        let en2 = (sel & 0x80) != 0
+        let w1 = false
+        let w2 = false
+        if en1 {
+            let inside = p.wh0 <= p.wh1 && x >= p.wh0.to_u16() && x <= p.wh1.to_u16()
+            w1 = if inv1 { !inside } else { inside }
+            if p.wh0 > p.wh1 { w1 = inv1 }
+        }
+        if en2 {
+            let inside = p.wh2 <= p.wh3 && x >= p.wh2.to_u16() && x <= p.wh3.to_u16()
+            w2 = if inv2 { !inside } else { inside }
+            if p.wh2 > p.wh3 { w2 = inv2 }
+        }
+        window_logic(w1, w2, en1 && en2, (p.wobjlog >> 2) & 3)
+    }
+}
+
+priv fn bpp_of(mode: u8, bg: u8) -> u8 {
+    if mode == 0 { 2 }
+    else if mode == 1 { if bg == 2 { 2 } else { 4 } }
+    else if mode == 2 { 4 }
+    else if mode == 3 { if bg == 0 { 8 } else { 4 } }
+    else if mode == 4 { if bg == 0 { 8 } else { 2 } }
+    else if mode == 5 { if bg == 0 { 4 } else { 2 } }
+    else if mode == 6 { 4 }
+    else { 8 }
+}
+
+priv fn bg_count(mode: u8) -> u8 {
+    if mode == 0 { 4 } else if mode == 1 { 3 } else if mode == 7 { 1 } else if mode == 6 { 1 } else { 2 }
+}
+
+priv fn tile_pixel(p: Ppu, chr_word: u16, tile: u16, px: u16, py: u16, bpp: u8) -> u8 {
+    let words_per = if bpp == 2 { 8u16 } else if bpp == 4 { 16u16 } else { 32u16 }
+    let base = add_u16w(chr_word, tile * words_per)
+    let row = vram_word(p, add_u16w(base, py))
+    let bit = 7 - (px & 7)
+    let c = ((row >> bit) & 1).to_u8() | ((((row >> 8) >> bit) & 1).to_u8() << 1)
+    if bpp >= 4 {
+        let row2 = vram_word(p, add_u16w(base, py + 8))
+        c = c | ((((row2 >> bit) & 1).to_u8()) << 2) | (((((row2 >> 8) >> bit) & 1).to_u8()) << 3)
+    }
+    if bpp == 8 {
+        let row3 = vram_word(p, add_u16w(base, py + 16))
+        let row4 = vram_word(p, add_u16w(base, py + 24))
+        c = c | ((((row3 >> bit) & 1).to_u8()) << 4) | (((((row3 >> 8) >> bit) & 1).to_u8()) << 5)
+        c = c | ((((row4 >> bit) & 1).to_u8()) << 6) | (((((row4 >> 8) >> bit) & 1).to_u8()) << 7)
+    }
+    c
+}
+
+priv fn bg_chr_base(p: Ppu, bg: u8) -> u16 {
+    if bg == 0 { ((p.bg12nba & 0x0f).to_u16()) << 12 }
+    else if bg == 1 { ((p.bg12nba >> 4).to_u16()) << 12 }
+    else if bg == 2 { ((p.bg34nba & 0x0f).to_u16()) << 12 }
+    else { ((p.bg34nba >> 4).to_u16()) << 12 }
+}
+
+priv fn mosaic_x(p: Ppu, bg: u8, x: u16) -> u16 {
+    if (p.mosaic & (1 << bg)) == 0 { return x }
+    let size = ((p.mosaic >> 4) + 1).to_u16()
+    x - (x % size)
+}
+
+@overflow(wrap)
+priv fn fetch_bg(p: Ppu, bg: u8, x: u16, y: u16) -> (u8, u8, bool) {
+    let mode = p.bgmode & 7
+    let bpp = bpp_of(mode, bg)
+    let large = (p.bgmode & (0x10 << bg)) != 0
+    let tw = if large { 16u16 } else { 8u16 }
+    let th = tw
+    let sx = mosaic_x(p, bg, x) + p.bg_hofs[bg.to_u64()]
+    let sy = y + p.bg_vofs[bg.to_u64()]
+    let map_x = sx / tw
+    let map_y = sy / th
+    let sc = p.bgsc[bg.to_u64()]
+    let base = ((sc >> 2).to_u16()) << 10
+    let wide = (sc & 1) != 0
+    let tall = (sc & 2) != 0
+    let tx = map_x & 31
+    let ty = map_y & 31
+    let screen = base
+    if wide && (map_x & 32) != 0 { screen = add_u16w(screen, 0x400) }
+    if tall && (map_y & 32) != 0 { screen = add_u16w(screen, if wide { 0x800 } else { 0x400 }) }
+    let entry = vram_word(p, add_u16w(screen, ty * 32 + tx))
+    let tile = entry & 0x3ff
+    let pal = ((entry >> 10) & 7).to_u8()
+    let hipri = (entry & 0x2000) != 0
+    let hflip = (entry & 0x4000) != 0
+    let vflip = (entry & 0x8000) != 0
+    let px = sx & (tw - 1)
+    let py = sy & (th - 1)
+    if hflip { px = (tw - 1) - px }
+    if vflip { py = (th - 1) - py }
+    if large {
+        if px >= 8 { tile = add_u16w(tile, 1); px = px - 8 }
+        if py >= 8 { tile = add_u16w(tile, 16); py = py - 8 }
+    }
+    let pix = tile_pixel(p, bg_chr_base(p, bg), tile, px, py, bpp)
+    (pix, pal, hipri)
+}
+
+@overflow(wrap)
+priv fn mode7_pixel(p: Ppu, x: u16, y: u16) -> (u8, bool) {
+    let sx = x.to_i32()
+    let sy = y.to_i32()
+    if (p.m7sel & 1) != 0 { sx = 255 - sx }
+    if (p.m7sel & 2) != 0 { sy = 255 - sy }
+    let a = signed16(p.m7a)
+    let b = signed16(p.m7b)
+    let c = signed16(p.m7c)
+    let d = signed16(p.m7d)
+    let cx = signed13(p.m7x)
+    let cy = signed13(p.m7y)
+    let hofs = signed13(p.bg_hofs[0])
+    let vofs = signed13(p.bg_vofs[0])
+    let vx = a * (sx + hofs - cx) + b * (sy + vofs - cy)
+    let vy = c * (sx + hofs - cx) + d * (sy + vofs - cy)
+    let tx = (vx >> 8) + cx
+    let ty = (vy >> 8) + cy
+    let outside = tx < 0 || ty < 0 || tx >= 1024 || ty >= 1024
+    if outside {
+        if (p.m7sel & 0x80) != 0 {
+            if (p.m7sel & 0x40) != 0 {
+                tx = 0
+                ty = 0
+            } else {
+                return (0, false)
+            }
+        } else {
+            tx = tx & 1023
+            ty = ty & 1023
+        }
+    }
+    let tile_x = (tx >> 3) & 127
+    let tile_y = (ty >> 3) & 127
+    let tile = vram_byte(p, ((tile_y * 128 + tile_x).to_u32()) << 1)
+    let px = (tx & 7).to_u32()
+    let py = (ty & 7).to_u32()
+    let pix = vram_byte(p, (((tile.to_u32() * 64) + py * 8 + px) << 1) + 1)
+    (pix, pix != 0)
+}
+
+priv fn obj_size(objsel: u8, large: bool) -> (u16, u16) {
+    let s = (objsel >> 5) & 7
+    if s == 0 { if large { (16, 16) } else { (8, 8) } }
+    else if s == 1 { if large { (32, 32) } else { (8, 8) } }
+    else if s == 2 { if large { (64, 64) } else { (8, 8) } }
+    else if s == 3 { if large { (32, 32) } else { (16, 16) } }
+    else if s == 4 { if large { (64, 64) } else { (16, 16) } }
+    else if s == 5 { if large { (64, 64) } else { (32, 32) } }
+    else if s == 6 { if large { (64, 32) } else { (32, 16) } }
+    else { if large { (32, 32) } else { (32, 16) } }
+}
+
+priv fn obj_chr_base(p: Ppu, name: bool) -> u16 {
+    let base = ((p.objsel & 7).to_u16()) << 13
+    if name {
+        add_u16w(base, ((((p.objsel >> 3) & 3).to_u16()) + 1) << 12)
+    } else {
+        base
+    }
+}
+
+priv fn sprite_on_line(p: Ppu, i: u64, y: u16) -> bool {
+    let oy = p.oam[i * 4 + 1].to_u16()
+    let hi = p.oam[512 + (i / 4)]
+    let large = ((hi >> ((((i & 3) * 2) + 1).to_u8())) & 1) != 0
+    let size = obj_size(p.objsel, large)
+    let h = size.1
+    let row = (y + 256 - oy) & 255
+    row < h
+}
+
+@overflow(wrap)
+priv fn fetch_obj_line(mut p: Ppu, y: u16, mut pix: Vec<u8>, mut pal: Vec<u8>, mut pri: Vec<u8>) {
+    let chosen: Vec<u8> = []
+    let i: u64 = 0
+    while i < 128 {
+        if sprite_on_line(p, i, y) {
+            if chosen.len() < 32 { chosen.push(i.to_u8()) }
+            else { p.range_over = true }
+        }
+        i += 1
+    }
+    let tiles_used: u16 = 0
+    let ci = chosen.len()
+    while ci > 0 {
+        ci -= 1
+        let si = chosen[ci].to_u64()
+        let ox_lo = p.oam[si * 4].to_u16()
+        let hi = p.oam[512 + (si / 4)]
+        let xhigh = (hi >> (((si & 3) * 2).to_u8())) & 1
+        let large = ((hi >> ((((si & 3) * 2) + 1).to_u8())) & 1) != 0
+        let ox = ox_lo.to_i32()
+        if xhigh != 0 { ox = ox - 256 }
+        let size = obj_size(p.objsel, large)
+        let attr = p.oam[si * 4 + 3]
+        let tile0 = p.oam[si * 4 + 2].to_u16() | (((attr & 1).to_u16()) << 8)
+        let palette = (attr >> 1) & 7
+        let priority = (attr >> 4) & 3
+        let hflip = (attr & 0x40) != 0
+        let vflip = (attr & 0x80) != 0
+        let oy = p.oam[si * 4 + 1].to_u16()
+        let row = (y + 256 - oy) & 255
+        if vflip { row = size.1 - 1 - row }
+        let tiles_w = size.0 / 8
+        let sliver: u16 = 0
+        while sliver < tiles_w {
+            let sx = sliver
+            if hflip { sx = tiles_w - 1 - sliver }
+            let screen_x = ox + (sliver.to_i32() * 8)
+            let onscreen = screen_x < 256 && (screen_x + 8) > 0
+            if onscreen || ox == -256 {
+                tiles_used = tiles_used + 1
+                if tiles_used > 34 {
+                    p.time_over = true
+                } else if onscreen {
+                    let t = add_u16w(tile0, sx + ((row / 8) << 4))
+                    let name = (t & 0x100) != 0
+                    let chr = obj_chr_base(p, name)
+                    let px: u16 = 0
+                    while px < 8 {
+                        let fx = px
+                        if hflip { fx = 7 - px }
+                        let c = tile_pixel(p, chr, t & 0xff, fx, row & 7, 4)
+                        let dx = screen_x + px.to_i32()
+                        if c != 0 && dx >= 0 && dx < 256 {
+                            let di = dx.to_u64()
+                            pix[di] = c
+                            pal[di] = palette
+                            pri[di] = priority
+                        }
+                        px += 1
+                    }
+                }
+            }
+            sliver += 1
+        }
+    }
+}
+
+priv fn pal_index(mode: u8, bg: u8, pal: u8, pix: u8) -> u16 {
+    let bpp = bpp_of(mode, bg)
+    if bpp == 8 { pix.to_u16() }
+    else if bpp == 4 { (pal.to_u16() * 16) + pix.to_u16() }
+    else {
+        if mode == 0 { (bg.to_u16() * 32) + (pal.to_u16() * 4) + pix.to_u16() }
+        else { (pal.to_u16() * 4) + pix.to_u16() }
+    }
+}
+
+priv fn layer_rank(mode: u8, bg3pri: bool, layer: u8, hipri: bool, objpri: u8) -> u8 {
+    if layer == 5 {
+        if objpri == 3 { 20 } else if objpri == 2 { 14 } else if objpri == 1 { 8 } else { 4 }
+    } else if layer == 0 {
+        0
+    } else {
+        let bg = layer - 1
+        if mode == 0 {
+            if bg == 0 { if hipri { 18 } else { 12 } }
+            else if bg == 1 { if hipri { 17 } else { 11 } }
+            else if bg == 2 { if hipri { 7 } else { 2 } }
+            else { if hipri { 6 } else { 1 } }
+        } else if mode == 1 {
+            if bg == 2 {
+                if bg3pri { if hipri { 19 } else { 1 } } else { if hipri { 6 } else { 1 } }
+            } else if bg == 0 { if hipri { 18 } else { 12 } }
+            else { if hipri { 17 } else { 11 } }
+        } else if mode == 7 {
+            if hipri { 12 } else { 6 }
+        } else {
+            if bg == 0 { if hipri { 18 } else { 10 } }
+            else { if hipri { 16 } else { 8 } }
+        }
+    }
+}
+
+priv fn scale5(c: u8, bright: u8) -> u8 {
+    let v = ((c.to_u16() * bright.to_u16()) / 15).to_u8()
+    (v << 3) | (v >> 2)
+}
+
+priv fn put_bgr(mut fb: Vec<u8>, x: u64, y: u64, color: u16, bright: u8) {
+    let r = scale5((color & 0x1f).to_u8(), bright)
+    let g = scale5(((color >> 5) & 0x1f).to_u8(), bright)
+    let b = scale5(((color >> 10) & 0x1f).to_u8(), bright)
+    let i = (y * 256 + x) * 4
+    if i + 3 < fb.len() {
+        fb[i] = r
+        fb[i + 1] = g
+        fb[i + 2] = b
+        fb[i + 3] = 255
+    }
+}
+
+priv fn math_apply(p: Ppu, main: u16, sub: u16, half: bool, sub_op: bool) -> u16 {
+    let r = (main & 0x1f).to_i32()
+    let g = ((main >> 5) & 0x1f).to_i32()
+    let b = ((main >> 10) & 0x1f).to_i32()
+    let sr = (sub & 0x1f).to_i32()
+    let sg = ((sub >> 5) & 0x1f).to_i32()
+    let sb = ((sub >> 10) & 0x1f).to_i32()
+    if sub_op {
+        r = r - sr
+        g = g - sg
+        b = b - sb
+    } else {
+        r = r + sr
+        g = g + sg
+        b = b + sb
+    }
+    if half {
+        r = r / 2
+        g = g / 2
+        b = b / 2
+    }
+    if r < 0 { r = 0 }
+    if g < 0 { g = 0 }
+    if b < 0 { b = 0 }
+    if r > 31 { r = 31 }
+    if g > 31 { g = 31 }
+    if b > 31 { b = 31 }
+    r.to_u16() | (g.to_u16() << 5) | (b.to_u16() << 10)
+}
+
+priv fn region_hit(kind: u8, inside: bool) -> bool {
+    if kind == 0 { false }
+    else if kind == 1 { !inside }
+    else if kind == 2 { inside }
+    else { true }
+}
+
+/// Render one visible scanline into the 256x224 framebuffer.
+/// `y` is 0..223 and corresponds to hardware V=y+1.
+@overflow(wrap)
+pub fn Ppu.render_scanline(mut p: Ppu, y: u64, move fb: Vec<u8>) -> Vec<u8> {
+    let outfb = fb
+    let bright = p.inidisp & 0x0f
+    if (p.inidisp & 0x80) != 0 || y >= 224 {
+        let x: u64 = 0
+        while x < 256 {
+            put_bgr(mut outfb, x, y, 0, 0)
+            x += 1
+        }
+        return move outfb
+    }
+    let mode = p.bgmode & 7
+    let bg3pri = (p.bgmode & 8) != 0
+    let obj_pix = Vec.filled<u8>(256, 0)
+    let obj_pal = Vec.filled<u8>(256, 0)
+    let obj_pri = Vec.filled<u8>(256, 0)
+    fetch_obj_line(mut p, y.to_u16(), mut obj_pix, mut obj_pal, mut obj_pri)
+    let x: u64 = 0
+    while x < 256 {
+        let xx = x.to_u16()
+        let main_c = cgram_color(p, 0)
+        let main_layer: u8 = 0
+        let main_rank: u8 = 0
+        let main_objpal: u8 = 0
+        let sub_c = cgram_color(p, 0)
+        let sub_rank: u8 = 0
+        let bg: u8 = 0
+        while bg < 4 {
+            if mode == 7 && bg == 0 {
+                let mp = mode7_pixel(p, xx, y.to_u16())
+                if mp.1 {
+                    let rank = layer_rank(mode, bg3pri, 1, false, 0)
+                    if (p.tm & 1) != 0 && !((p.tmw & 1) != 0 && layer_window(p, xx, 0)) && rank >= main_rank {
+                        main_c = cgram_color(p, mp.0.to_u16())
+                        main_layer = 1
+                        main_rank = rank
+                    }
+                    if (p.ts & 1) != 0 && !((p.tsw & 1) != 0 && layer_window(p, xx, 0)) && rank >= sub_rank {
+                        sub_c = cgram_color(p, mp.0.to_u16())
+                        sub_rank = rank
+                    }
+                }
+            } else if bg < bg_count(mode) && !(mode == 2 || mode == 4 || mode == 6) || (bg < 2 && (mode == 2 || mode == 4)) {
+                let bp = fetch_bg(p, bg, xx, y.to_u16())
+                if bp.0 != 0 {
+                    let rank = layer_rank(mode, bg3pri, bg + 1, bp.2, 0)
+                    let bit = 1 << bg
+                    let idx = pal_index(mode, bg, bp.1, bp.0)
+                    if (p.tm & bit) != 0 && !((p.tmw & bit) != 0 && layer_window(p, xx, bg)) && rank >= main_rank {
+                        main_c = cgram_color(p, idx)
+                        main_layer = bg + 1
+                        main_rank = rank
+                    }
+                    if (p.ts & bit) != 0 && !((p.tsw & bit) != 0 && layer_window(p, xx, bg)) && rank >= sub_rank {
+                        sub_c = cgram_color(p, idx)
+                        sub_rank = rank
+                    }
+                }
+            }
+            bg += 1
+        }
+        if obj_pix[x] != 0 {
+            let rank = layer_rank(mode, bg3pri, 5, false, obj_pri[x])
+            let idx = 128 + (obj_pal[x].to_u16() * 16) + obj_pix[x].to_u16()
+            if (p.tm & 0x10) != 0 && !((p.tmw & 0x10) != 0 && layer_window(p, xx, 4)) && rank >= main_rank {
+                main_c = cgram_color(p, idx)
+                main_layer = 5
+                main_rank = rank
+                main_objpal = obj_pal[x]
+            }
+            if (p.ts & 0x10) != 0 && !((p.tsw & 0x10) != 0 && layer_window(p, xx, 4)) && rank >= sub_rank {
+                sub_c = cgram_color(p, idx)
+                sub_rank = rank
+            }
+        }
+        let color_in = layer_window(p, xx, 5)
+        let main_black = region_hit((p.cgwsel >> 6) & 3, color_in)
+        let sub_clear = region_hit((p.cgwsel >> 4) & 3, color_in)
+        if main_black { main_c = 0 }
+        if sub_clear { sub_c = 0 }
+        let out = main_c
+        let math_layer = if main_layer == 0 {
+            (p.cgadsub & 0x20) != 0
+        } else if main_layer == 5 {
+            (p.cgadsub & 0x10) != 0 && main_objpal >= 4
+        } else {
+            (p.cgadsub & (1 << (main_layer - 1))) != 0
+        }
+        if math_layer && !sub_clear {
+            let addend = if (p.cgwsel & 2) != 0 { sub_c } else {
+                p.coldata_r.to_u16() | (p.coldata_g.to_u16() << 5) | (p.coldata_b.to_u16() << 10)
+            }
+            out = math_apply(p, main_c, addend, (p.cgadsub & 0x40) != 0, (p.cgadsub & 0x80) != 0)
+        }
+        put_bgr(mut outfb, x, y, out, bright)
+        x += 1
+    }
+    move outfb
+}

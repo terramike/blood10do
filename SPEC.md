@@ -118,7 +118,7 @@ A passing sample is evidence. A passing sample is not a proof of cycle accuracy.
 
 **Phase 1.** Clean-room 65C816 interpreter, bus, and cartridge loader for LoROM, HiROM, and ExHiROM, including SRAM windows and coprocessor rejection. Run `SingleStepTests/65816`. Framebuffer still comes from the Phase 0 test pattern until the PPU is ready.
 
-**Phase 2.** PPU and APU sufficient for a visible, audible frame. Run selected `undisbeliever/snes-test-roms` images locally.
+**Phase 2.** Scanline PPU, DMA/HDMA, SNES I/O, NMI/IRQ, and joypad. A supported ROM produces a visible frame. Audio stays silent behind a temporary APU IPL stub until Phase 3. Run selected `undisbeliever/snes-test-roms` images locally.
 
 **Phase 3.** Timing and edge cases. Compare selected traces against LakeSnes as an oracle, without copying LakeSnes code. Add tribunal properties for mapper bounds, framebuffer size, and ABI stability.
 
