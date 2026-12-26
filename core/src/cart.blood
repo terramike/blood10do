@@ -34,6 +34,7 @@ pub struct Cart {
     pub supported: bool
     pub loaded: bool
     pub header_score: i32
+    pub sram_dirty: bool
 }
 
 pub fn Cart.empty() -> Cart {
@@ -58,6 +59,7 @@ pub fn Cart.empty() -> Cart {
         supported: false,
         loaded: false,
         header_score: 0,
+        sram_dirty: false,
     }
 }
 
@@ -418,6 +420,7 @@ pub fn Cart.write(mut c: Cart, addr: u32, val: u8) -> bool {
     if sram_hit is .Some(off) {
         if off < c.sram.len() {
             c.sram[off] = val
+            c.sram_dirty = true
             return true
         }
     }
@@ -431,6 +434,7 @@ pub fn Cart.load_sram(mut c: Cart, data: [u8]) {
         c.sram[i] = data[i]
         i += 1
     }
+    c.sram_dirty = true
 }
 
 pub fn mapper_name(mapper: u8) -> str {

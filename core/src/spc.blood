@@ -1,0 +1,807 @@
+/// Clean-room Sony SPC700 (S-SMP CPU) and APU glue.
+/// Sources: SNESdev SPC-700 instruction set, S-SMP registers, Booting the SPC700;
+/// Anomie SPC700 Doc (IPL ROM bytes, DIV algorithm, timers, DAA/DAS).
+/// No emulator source was copied.
+namespace blood10do
+
+pub const SPC_N: u8 = 0x80
+pub const SPC_V: u8 = 0x40
+pub const SPC_P: u8 = 0x20
+pub const SPC_B: u8 = 0x10
+pub const SPC_H: u8 = 0x08
+pub const SPC_I: u8 = 0x04
+pub const SPC_Z: u8 = 0x02
+pub const SPC_C: u8 = 0x01
+pub const ARAM_LEN: u64 = 65536
+pub const SPC_CYCLES_PER_FRAME: u64 = 17088
+pub const CPU_CYCLES_PER_FRAME: u64 = 47160
+
+pub struct Apu {
+    pub aram: Vec<u8>
+    pub pc: u16
+    pub a: u8
+    pub x: u8
+    pub y: u8
+    pub sp: u8
+    pub psw: u8
+    pub cycles: u64
+    pub halted: bool
+    pub stopped: bool
+    pub flat: bool
+    pub ipl_enable: bool
+    pub control: u8
+    pub testreg: u8
+    pub dspaddr: u8
+    pub cpu_in: Vec<u8>
+    pub spc_out: Vec<u8>
+    pub t_target: Vec<u8>
+    pub t_stage1: Vec<u16>
+    pub t_stage2: Vec<u8>
+    pub t_out: Vec<u8>
+    pub dsp: Dsp
+    pub sample_phase: u8
+    pub frame_audio: Vec<u8>
+    pub frame_samples: u64
+}
+
+@overflow(wrap)
+priv fn add8(a: u8, b: u8) -> u8 { a + b }
+@overflow(wrap)
+priv fn sub8(a: u8, b: u8) -> u8 { a - b }
+@overflow(wrap)
+priv fn add16(a: u16, b: u16) -> u16 { a + b }
+@overflow(wrap)
+priv fn add64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn ipl_byte(i: u64) -> u8 {
+    match i {
+        0 => 0xcd, 1 => 0xef, 2 => 0xbd, 3 => 0xe8, 4 => 0x00, 5 => 0xc6, 6 => 0x1d, 7 => 0xd0,
+        8 => 0xfc, 9 => 0x8f, 10 => 0xaa, 11 => 0xf4, 12 => 0x8f, 13 => 0xbb, 14 => 0xf5, 15 => 0x78,
+        16 => 0xcc, 17 => 0xf4, 18 => 0xd0, 19 => 0xfb, 20 => 0x2f, 21 => 0x19, 22 => 0xeb, 23 => 0xf4,
+        24 => 0xd0, 25 => 0xfc, 26 => 0x7e, 27 => 0xf4, 28 => 0xd0, 29 => 0x0b, 30 => 0xe4, 31 => 0xf5,
+        32 => 0xcb, 33 => 0xf4, 34 => 0xd7, 35 => 0x00, 36 => 0xfc, 37 => 0xd0, 38 => 0xf3, 39 => 0xab,
+        40 => 0x01, 41 => 0x10, 42 => 0xef, 43 => 0x7e, 44 => 0xf4, 45 => 0x10, 46 => 0xeb, 47 => 0xba,
+        48 => 0xf6, 49 => 0xda, 50 => 0x00, 51 => 0xba, 52 => 0xf4, 53 => 0xc4, 54 => 0xf4, 55 => 0xdd,
+        56 => 0x5d, 57 => 0xd0, 58 => 0xdb, 59 => 0x1f, 60 => 0x00, 61 => 0x00, 62 => 0xc0, 63 => 0xff,
+        _ => 0,
+    }
+}
+
+pub fn Apu.new() -> Apu {
+    Apu {
+        aram: Vec.filled<u8>(ARAM_LEN, 0),
+        pc: 0xffc0, a: 0, x: 0, y: 0, sp: 0xef, psw: 0x02,
+        cycles: 0, halted: false, stopped: false, flat: false,
+        ipl_enable: true, control: 0xb0, testreg: 0x0a, dspaddr: 0,
+        cpu_in: Vec.filled<u8>(4, 0),
+        spc_out: Vec.filled<u8>(4, 0),
+        t_target: Vec.filled<u8>(3, 0),
+        t_stage1: Vec.filled<u16>(3, 0),
+        t_stage2: Vec.filled<u8>(3, 0),
+        t_out: Vec.filled<u8>(3, 0),
+        dsp: Dsp.new(),
+        sample_phase: 0,
+        frame_audio: Vec.filled<u8>(AUDIO_LEN, 0),
+        frame_samples: 0,
+    }
+}
+
+pub fn Apu.flat_ram() -> Apu {
+    let a = Apu.new()
+    a.flat = true
+    a.ipl_enable = false
+    a.pc = 0
+    a.psw = 0
+    a
+}
+
+pub fn Apu.reset(mut a: Apu) {
+    let flat = a.flat
+    a = Apu.new()
+    a.flat = flat
+    if flat { a.ipl_enable = false }
+    let lo = a.read_mem(0xfffe)
+    let hi = a.read_mem(0xffff)
+    a.pc = lo.to_u16() | (hi.to_u16() << 8)
+}
+
+priv fn Apu.flag(a: Apu, mask: u8) -> bool { (a.psw & mask) != 0 }
+priv fn Apu.set_flag(mut a: Apu, mask: u8, on: bool) {
+    if on { a.psw = a.psw | mask } else { a.psw = a.psw & (mask ^ 0xff) }
+}
+priv fn Apu.nz8(mut a: Apu, v: u8) {
+    a.set_flag(SPC_Z, v == 0)
+    a.set_flag(SPC_N, (v & 0x80) != 0)
+}
+priv fn Apu.nz16(mut a: Apu, v: u16) {
+    a.set_flag(SPC_Z, v == 0)
+    a.set_flag(SPC_N, (v & 0x8000) != 0)
+}
+priv fn Apu.ya(a: Apu) -> u16 { a.a.to_u16() | (a.y.to_u16() << 8) }
+priv fn Apu.set_ya(mut a: Apu, v: u16) {
+    a.a = v.to_u8()
+    a.y = (v >> 8).to_u8()
+}
+
+priv fn Apu.dp(a: Apu, off: u8) -> u16 {
+    let page: u16 = if a.flag(SPC_P) { 0x0100 } else { 0 }
+    page | off.to_u16()
+}
+priv fn Apu.dp_idx(a: Apu, off: u8, idx: u8) -> u16 {
+    let page: u16 = if a.flag(SPC_P) { 0x0100 } else { 0 }
+    page | add8(off, idx).to_u16()
+}
+
+priv fn Apu.read_mem(mut a: Apu, addr: u16) -> u8 {
+    if a.flat { return a.aram[addr.to_u64()] }
+    if a.ipl_enable && addr >= 0xffc0 { return ipl_byte((addr - 0xffc0).to_u64()) }
+    if addr >= 0x00f0 && addr <= 0x00ff { return a.read_mmio(addr) }
+    a.aram[addr.to_u64()]
+}
+
+priv fn Apu.write_mem(mut a: Apu, addr: u16, val: u8) {
+    let ram_ok = a.flat || (a.testreg & 0x02) != 0 || (addr >= 0x00f0 && addr <= 0x00ff)
+    if ram_ok { a.aram[addr.to_u64()] = val }
+    if a.flat { return }
+    if addr >= 0x00f0 && addr <= 0x00ff { a.write_mmio(addr, val) }
+}
+
+priv fn Apu.read_mmio(mut a: Apu, addr: u16) -> u8 {
+    if addr == 0xf2 { return a.dspaddr & 0x7f }
+    if addr == 0xf3 { return a.dsp.read(a.dspaddr) }
+    if addr == 0xf4 { return a.cpu_in[0] }
+    if addr == 0xf5 { return a.cpu_in[1] }
+    if addr == 0xf6 { return a.cpu_in[2] }
+    if addr == 0xf7 { return a.cpu_in[3] }
+    if addr == 0xf8 { return a.aram[0xf8] }
+    if addr == 0xf9 { return a.aram[0xf9] }
+    if addr == 0xfd { let v = a.t_out[0] & 0x0f; a.t_out[0] = 0; return v }
+    if addr == 0xfe { let v = a.t_out[1] & 0x0f; a.t_out[1] = 0; return v }
+    if addr == 0xff { let v = a.t_out[2] & 0x0f; a.t_out[2] = 0; return v }
+    0
+}
+
+priv fn Apu.write_mmio(mut a: Apu, addr: u16, val: u8) {
+    if addr == 0xf0 {
+        if !a.flag(SPC_P) { a.testreg = val }
+        return
+    }
+    if addr == 0xf1 {
+        let was = a.control
+        a.control = val
+        a.ipl_enable = (val & 0x80) != 0
+        if (val & 0x10) != 0 { a.cpu_in[0] = 0; a.cpu_in[1] = 0 }
+        if (val & 0x20) != 0 { a.cpu_in[2] = 0; a.cpu_in[3] = 0 }
+        let i: u64 = 0
+        while i < 3 {
+            let bit = 1u8 << i.to_u8()
+            if (val & bit) != 0 && (was & bit) == 0 {
+                a.t_stage2[i] = 0
+                a.t_out[i] = 0
+            }
+            i += 1
+        }
+        return
+    }
+    if addr == 0xf2 { a.dspaddr = val; return }
+    if addr == 0xf3 {
+        if (a.dspaddr & 0x80) == 0 { a.dsp.write(a.dspaddr, val) }
+        return
+    }
+    if addr == 0xf4 { a.spc_out[0] = val; return }
+    if addr == 0xf5 { a.spc_out[1] = val; return }
+    if addr == 0xf6 { a.spc_out[2] = val; return }
+    if addr == 0xf7 { a.spc_out[3] = val; return }
+    if addr == 0xfa { a.t_target[0] = val; return }
+    if addr == 0xfb { a.t_target[1] = val; return }
+    if addr == 0xfc { a.t_target[2] = val }
+}
+
+pub fn Apu.peek(mut a: Apu, addr: u16) -> u8 { a.read_mem(addr) }
+
+pub fn Apu.cpu_read_port(a: Apu, port: u64) -> u8 { a.spc_out[port & 3] }
+pub fn Apu.cpu_write_port(mut a: Apu, port: u64, val: u8) { a.cpu_in[port & 3] = val }
+
+priv fn Apu.fetch8(mut a: Apu) -> u8 {
+    let v = a.read_mem(a.pc)
+    a.pc = add16(a.pc, 1)
+    v
+}
+priv fn Apu.fetch16(mut a: Apu) -> u16 {
+    let lo = a.fetch8().to_u16()
+    let hi = a.fetch8().to_u16()
+    lo | (hi << 8)
+}
+priv fn Apu.push8(mut a: Apu, val: u8) {
+    a.write_mem(0x0100 | a.sp.to_u16(), val)
+    a.sp = sub8(a.sp, 1)
+}
+priv fn Apu.pull8(mut a: Apu) -> u8 {
+    a.sp = add8(a.sp, 1)
+    a.read_mem(0x0100 | a.sp.to_u16())
+}
+priv fn Apu.read_dp_word(mut a: Apu, off: u8) -> u16 {
+    let lo = a.read_mem(a.dp(off)).to_u16()
+    let hi = a.read_mem(a.dp(add8(off, 1))).to_u16()
+    lo | (hi << 8)
+}
+priv fn Apu.write_dp_word(mut a: Apu, off: u8, val: u16) {
+    let _ = a.read_mem(a.dp(off))
+    a.write_mem(a.dp(add8(off, 1)), (val >> 8).to_u8())
+    a.write_mem(a.dp(off), val.to_u8())
+}
+
+priv fn Apu.adc8(mut a: Apu, lhs: u8, rhs: u8) -> u8 {
+    let c: u8 = if a.flag(SPC_C) { 1 } else { 0 }
+    let sum = lhs.to_u16() + rhs.to_u16() + c.to_u16()
+    let r = sum.to_u8()
+    a.set_flag(SPC_C, sum > 0xff)
+    a.set_flag(SPC_H, (lhs & 0x0f) + (rhs & 0x0f) + c > 0x0f)
+    a.set_flag(SPC_V, ((lhs ^ r) & (rhs ^ r) & 0x80) != 0)
+    a.nz8(r)
+    r
+}
+priv fn Apu.sbc8(mut a: Apu, lhs: u8, rhs: u8) -> u8 { a.adc8(lhs, rhs ^ 0xff) }
+priv fn Apu.cmp8(mut a: Apu, lhs: u8, rhs: u8) {
+    a.set_flag(SPC_C, lhs >= rhs)
+    a.nz8(sub8(lhs, rhs))
+}
+
+priv fn Apu.rel(a: Apu, off: u8) -> u16 {
+    let s = if (off & 0x80) != 0 { off.to_u16() | 0xff00 } else { off.to_u16() }
+    add16(a.pc, s)
+}
+priv fn Apu.branch(mut a: Apu, take: bool) {
+    let off = a.fetch8()
+    if take {
+        a.pc = a.rel(off)
+        a.cycles = add64(a.cycles, 2)
+    }
+}
+
+priv fn Apu.asl8(mut a: Apu, v: u8) -> u8 {
+    a.set_flag(SPC_C, (v & 0x80) != 0)
+    let r = add8(v, v)
+    a.nz8(r)
+    r
+}
+priv fn Apu.lsr8(mut a: Apu, v: u8) -> u8 {
+    a.set_flag(SPC_C, (v & 1) != 0)
+    let r = v >> 1
+    a.nz8(r)
+    r
+}
+priv fn Apu.rol8(mut a: Apu, v: u8) -> u8 {
+    let c: u8 = if a.flag(SPC_C) { 1 } else { 0 }
+    a.set_flag(SPC_C, (v & 0x80) != 0)
+    let r = add8(v, v) | c
+    a.nz8(r)
+    r
+}
+priv fn Apu.ror8(mut a: Apu, v: u8) -> u8 {
+    let c: u8 = if a.flag(SPC_C) { 0x80 } else { 0 }
+    a.set_flag(SPC_C, (v & 1) != 0)
+    let r = (v >> 1) | c
+    a.nz8(r)
+    r
+}
+priv fn Apu.call(mut a: Apu, dest: u16) {
+    a.push8((a.pc >> 8).to_u8())
+    a.push8(a.pc.to_u8())
+    a.pc = dest
+}
+
+@overflow(wrap)
+priv fn Apu.addw(mut a: Apu, rhs: u16) {
+    let ya = a.ya()
+    let sum = ya.to_u32() + rhs.to_u32()
+    let r = sum.to_u16()
+    a.set_flag(SPC_C, sum > 0xffff)
+    let lo = (ya & 0xff) + (rhs & 0xff)
+    let hc: u16 = if lo > 0xff { 1 } else { 0 }
+    a.set_flag(SPC_H, ((ya >> 8) & 0x0f) + ((rhs >> 8) & 0x0f) + hc > 0x0f)
+    a.set_flag(SPC_V, ((ya ^ r) & (rhs ^ r) & 0x8000) != 0)
+    a.set_ya(r)
+    a.nz16(r)
+}
+@overflow(wrap)
+priv fn Apu.subw(mut a: Apu, rhs: u16) {
+    let ya = a.ya()
+    let r = ya - rhs
+    a.set_flag(SPC_C, ya >= rhs)
+    let n = rhs ^ 0xffff
+    let lo = (ya & 0xff) + (n & 0xff) + 1
+    let hc: u16 = if lo > 0xff { 1 } else { 0 }
+    a.set_flag(SPC_H, ((ya >> 8) & 0x0f) + ((n >> 8) & 0x0f) + hc > 0x0f)
+    a.set_flag(SPC_V, ((ya ^ rhs) & (ya ^ r) & 0x8000) != 0)
+    a.set_ya(r)
+    a.nz16(r)
+}
+@overflow(wrap)
+priv fn Apu.cmpw(mut a: Apu, rhs: u16) {
+    let ya = a.ya()
+    a.set_flag(SPC_C, ya >= rhs)
+    a.nz16(ya - rhs)
+}
+
+@overflow(wrap)
+priv fn Apu.mul(mut a: Apu) {
+    let prod = a.y.to_u16() * a.a.to_u16()
+    a.set_ya(prod)
+    a.nz8(a.y)
+}
+
+@overflow(wrap)
+priv fn Apu.div(mut a: Apu) {
+    // Anomie DIV algorithm: 9-bit restoring divide.
+    let x = a.x
+    a.set_flag(SPC_H, (x & 0x0f) <= (a.y & 0x0f))
+    let yva: u32 = a.ya().to_u32()
+    let xv: u32 = x.to_u32() << 9
+    let i: u8 = 0
+    while i < 9 {
+        yva = ((yva << 1) | (yva >> 16)) & 0x1ffff
+        if yva >= xv { yva = yva ^ 1 }
+        if (yva & 1) != 0 { yva = yva - xv }
+        yva = yva & 0x1ffff
+        i += 1
+    }
+    a.a = (yva & 0xff).to_u8()
+    a.y = ((yva >> 9) & 0xff).to_u8()
+    a.set_flag(SPC_V, (yva & 0x100) != 0)
+    a.nz8(a.a)
+}
+
+priv fn Apu.daa(mut a: Apu) {
+    if a.flag(SPC_C) || a.a > 0x99 {
+        a.a = add8(a.a, 0x60)
+        a.set_flag(SPC_C, true)
+    }
+    if a.flag(SPC_H) || (a.a & 0x0f) > 9 {
+        a.a = add8(a.a, 0x06)
+    }
+    a.nz8(a.a)
+}
+priv fn Apu.das(mut a: Apu) {
+    if !a.flag(SPC_C) || a.a > 0x99 {
+        a.a = sub8(a.a, 0x60)
+        a.set_flag(SPC_C, false)
+    }
+    if !a.flag(SPC_H) || (a.a & 0x0f) > 9 {
+        a.a = sub8(a.a, 0x06)
+    }
+    a.nz8(a.a)
+}
+
+priv fn Apu.bitop_addr(mut a: Apu) -> (u16, u8) {
+    let opnd = a.fetch16()
+    (opnd & 0x1fff, (opnd >> 13).to_u8())
+}
+priv fn Apu.get_bit(mut a: Apu, addr: u16, bit: u8) -> bool {
+    (a.read_mem(addr) & (1u8 << bit)) != 0
+}
+
+priv fn Apu.tset(mut a: Apu, set: bool) {
+    let addr = a.fetch16()
+    let old = a.read_mem(addr)
+    a.nz8(sub8(a.a, old))
+    if set { a.write_mem(addr, old | a.a) } else { a.write_mem(addr, old & (a.a ^ 0xff)) }
+}
+
+priv fn Apu.rmw_dp(mut a: Apu, addr: u16, kind: u8) {
+    let v = a.read_mem(addr)
+    let r = match kind {
+        0 => a.asl8(v),
+        1 => a.lsr8(v),
+        2 => a.rol8(v),
+        3 => a.ror8(v),
+        4 => { let n = add8(v, 1); a.nz8(n); n },
+        _ => { let n = sub8(v, 1); a.nz8(n); n },
+    }
+    a.write_mem(addr, r)
+}
+
+priv fn Apu.logic_a(mut a: Apu, v: u8, kind: u8) {
+    if kind == 0 { a.a = a.a | v }
+    else if kind == 1 { a.a = a.a & v }
+    else { a.a = a.a ^ v }
+    a.nz8(a.a)
+}
+
+priv fn Apu.alu_mem(mut a: Apu, addr: u16, kind: u8) {
+    let v = a.read_mem(addr)
+    if kind == 0 { a.a = a.a | v; a.nz8(a.a) }
+    else if kind == 1 { a.a = a.a & v; a.nz8(a.a) }
+    else if kind == 2 { a.a = a.a ^ v; a.nz8(a.a) }
+    else if kind == 3 { a.cmp8(a.a, v) }
+    else if kind == 4 { a.a = a.adc8(a.a, v) }
+    else { a.a = a.sbc8(a.a, v) }
+}
+
+priv fn Apu.alu_dpdp(mut a: Apu, kind: u8) {
+    let src = a.fetch8()
+    let dst = a.fetch8()
+    let sv = a.read_mem(a.dp(src))
+    let dv = a.read_mem(a.dp(dst))
+    let r = if kind == 0 { dv | sv }
+        else if kind == 1 { dv & sv }
+        else if kind == 2 { dv ^ sv }
+        else if kind == 3 { dv } // cmp handled below
+        else if kind == 4 { a.adc8(dv, sv) }
+        else { a.sbc8(dv, sv) }
+    if kind == 3 { a.cmp8(dv, sv) }
+    else if kind <= 2 { a.nz8(r); a.write_mem(a.dp(dst), r) }
+    else { a.write_mem(a.dp(dst), r) }
+}
+
+priv fn Apu.alu_dpimm(mut a: Apu, kind: u8) {
+    let imm = a.fetch8()
+    let dst = a.fetch8()
+    let dv = a.read_mem(a.dp(dst))
+    if kind == 3 { a.cmp8(dv, imm); return }
+    let r = if kind == 0 { dv | imm }
+        else if kind == 1 { dv & imm }
+        else if kind == 2 { dv ^ imm }
+        else if kind == 4 { a.adc8(dv, imm) }
+        else { a.sbc8(dv, imm) }
+    if kind <= 2 { a.nz8(r) }
+    a.write_mem(a.dp(dst), r)
+}
+
+priv fn Apu.alu_xy(mut a: Apu, kind: u8) {
+    let sv = a.read_mem(a.dp(a.y))
+    let dv = a.read_mem(a.dp(a.x))
+    if kind == 3 { a.cmp8(dv, sv); return }
+    let r = if kind == 0 { dv | sv }
+        else if kind == 1 { dv & sv }
+        else if kind == 2 { dv ^ sv }
+        else if kind == 4 { a.adc8(dv, sv) }
+        else { a.sbc8(dv, sv) }
+    if kind <= 2 { a.nz8(r) }
+    a.write_mem(a.dp(a.x), r)
+}
+
+@overflow(wrap)
+pub fn Apu.tick_one(mut a: Apu) {
+    a.cycles = add64(a.cycles, 1)
+    if (a.testreg & 0x08) != 0 && (a.testreg & 0x01) == 0 {
+        let i: u64 = 0
+        while i < 3 {
+            let period: u16 = if i == 2 { 16 } else { 128 }
+            a.t_stage1[i] = a.t_stage1[i] + 1
+            if a.t_stage1[i] >= period {
+                a.t_stage1[i] = 0
+                if (a.control & (1u8 << i.to_u8())) != 0 {
+                    a.t_stage2[i] = add8(a.t_stage2[i], 1)
+                    let hit = if a.t_target[i] == 0 { a.t_stage2[i] == 0 } else { a.t_stage2[i] == a.t_target[i] }
+                    if hit {
+                        a.t_stage2[i] = 0
+                        a.t_out[i] = add8(a.t_out[i], 1) & 0x0f
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    a.sample_phase = add8(a.sample_phase, 1)
+    if a.sample_phase >= 32 {
+        a.sample_phase = 0
+        let pair = a.dsp.sample(mut a.aram)
+        if a.frame_samples < AUDIO_FRAMES {
+            let i = a.frame_samples * 4
+            let l = pair.0.to_u16()
+            let r = pair.1.to_u16()
+            a.frame_audio[i] = l.to_u8()
+            a.frame_audio[i + 1] = (l >> 8).to_u8()
+            a.frame_audio[i + 2] = r.to_u8()
+            a.frame_audio[i + 3] = (r >> 8).to_u8()
+            a.frame_samples = a.frame_samples + 1
+        }
+    }
+}
+
+priv fn Apu.spend(mut a: Apu, n: u8) {
+    let start = a.cycles
+    while (a.cycles - start) < n.to_u64() {
+        a.tick_one()
+    }
+}
+
+pub fn Apu.begin_frame(mut a: Apu) {
+    a.frame_audio = Vec.filled<u8>(AUDIO_LEN, 0)
+    a.frame_samples = 0
+}
+
+pub fn Apu.run_cycles(mut a: Apu, n: u64) {
+    let target = a.cycles + n
+    while a.cycles < target {
+        a.step()
+    }
+}
+
+pub fn Apu.boot_ready(mut a: Apu) {
+    let guard: u64 = 0
+    while guard < 4000 {
+        if a.spc_out[0] == 0xaa && a.spc_out[1] == 0xbb { return }
+        a.step()
+        guard += 1
+    }
+}
+
+priv fn Apu.alu_mem_imm(mut a: Apu, v: u8, kind: u8) {
+    if kind == 0 { a.a = a.a | v; a.nz8(a.a) }
+    else if kind == 1 { a.a = a.a & v; a.nz8(a.a) }
+    else if kind == 2 { a.a = a.a ^ v; a.nz8(a.a) }
+    else if kind == 3 { a.cmp8(a.a, v) }
+    else if kind == 4 { a.a = a.adc8(a.a, v) }
+    else { a.a = a.sbc8(a.a, v) }
+}
+
+@overflow(wrap)
+@overflow(wrap)
+pub fn Apu.step(mut a: Apu) {
+    if a.stopped || a.halted {
+        a.spend(2)
+        return
+    }
+    let op = a.fetch8()
+    match op {
+
+        0 => { a.spend(2) }
+        1 => { let lo = a.read_mem(65502).to_u16(); let hi = a.read_mem(65503).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        2 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 1); a.spend(4) }
+        3 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 1) != 0); a.spend(5) }
+        4 => { let d = a.fetch8(); a.alu_mem(a.dp(d), 0); a.spend(3) }
+        5 => { let ad = a.fetch16(); a.alu_mem(ad, 0); a.spend(4) }
+        6 => { a.alu_mem(a.dp(a.x), 0); a.spend(3) }
+        7 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.alu_mem(ad, 0); a.spend(6) }
+        8 => { let v = a.fetch8(); a.alu_mem_imm(v, 0); a.spend(2) }
+        9 => { a.alu_dpdp(0); a.spend(6) }
+        10 => { let p = a.bitop_addr(); if a.get_bit(p.0, p.1) { a.set_flag(SPC_C, true) }; a.spend(5) }
+        11 => { let d = a.fetch8(); a.rmw_dp(a.dp(d), 0); a.spend(4) }
+        12 => { let ad = a.fetch16(); a.rmw_dp(ad, 0); a.spend(5) }
+        13 => { a.push8(a.psw); a.spend(4) }
+        14 => { a.tset(true); a.spend(6) }
+        15 => { a.push8((a.pc >> 8).to_u8()); a.push8(a.pc.to_u8()); a.push8(a.psw); a.set_flag(SPC_B, true); a.set_flag(SPC_I, false); let lo = a.read_mem(0xffde).to_u16(); let hi = a.read_mem(0xffdf).to_u16(); a.pc = lo | (hi << 8); a.spend(8) }
+        16 => { a.branch(!a.flag(SPC_N)); a.spend(2) }
+        17 => { let lo = a.read_mem(65500).to_u16(); let hi = a.read_mem(65501).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        18 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 254); a.spend(4) }
+        19 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 1) == 0); a.spend(5) }
+        20 => { let d = a.fetch8(); a.alu_mem(a.dp_idx(d, a.x), 0); a.spend(4) }
+        21 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.alu_mem(ad, 0); a.spend(5) }
+        22 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.alu_mem(ad, 0); a.spend(5) }
+        23 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.alu_mem(ad, 0); a.spend(6) }
+        24 => { a.alu_dpimm(0); a.spend(5) }
+        25 => { a.alu_xy(0); a.spend(5) }
+        26 => { let d = a.fetch8(); let v = a.read_dp_word(d) - 1; a.write_dp_word(d, v); a.nz16(v); a.spend(6) }
+        27 => { let d = a.fetch8(); a.rmw_dp(a.dp_idx(d, a.x), 0); a.spend(5) }
+        28 => { a.a = a.asl8(a.a); a.spend(2) }
+        29 => { a.x = sub8(a.x, 1); a.nz8(a.x); a.spend(2) }
+        30 => { let ad = a.fetch16(); a.cmp8(a.x, a.read_mem(ad)); a.spend(4) }
+        31 => { let base = add16(a.fetch16(), a.x.to_u16()); let lo = a.read_mem(base).to_u16(); let hi = a.read_mem(add16(base, 1)).to_u16(); a.pc = lo | (hi << 8); a.spend(6) }
+        32 => { a.set_flag(SPC_P, false); a.spend(2) }
+        33 => { let lo = a.read_mem(65498).to_u16(); let hi = a.read_mem(65499).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        34 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 2); a.spend(4) }
+        35 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 2) != 0); a.spend(5) }
+        36 => { let d = a.fetch8(); a.alu_mem(a.dp(d), 1); a.spend(3) }
+        37 => { let ad = a.fetch16(); a.alu_mem(ad, 1); a.spend(4) }
+        38 => { a.alu_mem(a.dp(a.x), 1); a.spend(3) }
+        39 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.alu_mem(ad, 1); a.spend(6) }
+        40 => { let v = a.fetch8(); a.alu_mem_imm(v, 1); a.spend(2) }
+        41 => { a.alu_dpdp(1); a.spend(6) }
+        42 => { let p = a.bitop_addr(); if !a.get_bit(p.0, p.1) { a.set_flag(SPC_C, true) }; a.spend(5) }
+        43 => { let d = a.fetch8(); a.rmw_dp(a.dp(d), 2); a.spend(4) }
+        44 => { let ad = a.fetch16(); a.rmw_dp(ad, 2); a.spend(5) }
+        45 => { a.push8(a.a); a.spend(4) }
+        46 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch(a.a != v); a.spend(5) }
+        47 => { a.branch(true); a.spend(2) }
+        48 => { a.branch(a.flag(SPC_N)); a.spend(2) }
+        49 => { let lo = a.read_mem(65496).to_u16(); let hi = a.read_mem(65497).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        50 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 253); a.spend(4) }
+        51 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 2) == 0); a.spend(5) }
+        52 => { let d = a.fetch8(); a.alu_mem(a.dp_idx(d, a.x), 1); a.spend(4) }
+        53 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.alu_mem(ad, 1); a.spend(5) }
+        54 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.alu_mem(ad, 1); a.spend(5) }
+        55 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.alu_mem(ad, 1); a.spend(6) }
+        56 => { a.alu_dpimm(1); a.spend(5) }
+        57 => { a.alu_xy(1); a.spend(5) }
+        58 => { let d = a.fetch8(); let v = add16(a.read_dp_word(d), 1); a.write_dp_word(d, v); a.nz16(v); a.spend(6) }
+        59 => { let d = a.fetch8(); a.rmw_dp(a.dp_idx(d, a.x), 2); a.spend(5) }
+        60 => { a.a = a.rol8(a.a); a.spend(2) }
+        61 => { a.x = add8(a.x, 1); a.nz8(a.x); a.spend(2) }
+        62 => { let d = a.fetch8(); a.cmp8(a.x, a.read_mem(a.dp(d))); a.spend(3) }
+        63 => { let dest = a.fetch16(); a.call(dest); a.spend(8) }
+        64 => { a.set_flag(SPC_P, true); a.spend(2) }
+        65 => { let lo = a.read_mem(65494).to_u16(); let hi = a.read_mem(65495).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        66 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 4); a.spend(4) }
+        67 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 4) != 0); a.spend(5) }
+        68 => { let d = a.fetch8(); a.alu_mem(a.dp(d), 2); a.spend(3) }
+        69 => { let ad = a.fetch16(); a.alu_mem(ad, 2); a.spend(4) }
+        70 => { a.alu_mem(a.dp(a.x), 2); a.spend(3) }
+        71 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.alu_mem(ad, 2); a.spend(6) }
+        72 => { let v = a.fetch8(); a.alu_mem_imm(v, 2); a.spend(2) }
+        73 => { a.alu_dpdp(2); a.spend(6) }
+        74 => { let p = a.bitop_addr(); if !a.get_bit(p.0, p.1) { a.set_flag(SPC_C, false) }; a.spend(4) }
+        75 => { let d = a.fetch8(); a.rmw_dp(a.dp(d), 1); a.spend(4) }
+        76 => { let ad = a.fetch16(); a.rmw_dp(ad, 1); a.spend(5) }
+        77 => { a.push8(a.x); a.spend(4) }
+        78 => { a.tset(false); a.spend(6) }
+        79 => { let u = a.fetch8(); a.call(0xff00 | u.to_u16()); a.spend(6) }
+        80 => { a.branch(!a.flag(SPC_V)); a.spend(2) }
+        81 => { let lo = a.read_mem(65492).to_u16(); let hi = a.read_mem(65493).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        82 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 251); a.spend(4) }
+        83 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 4) == 0); a.spend(5) }
+        84 => { let d = a.fetch8(); a.alu_mem(a.dp_idx(d, a.x), 2); a.spend(4) }
+        85 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.alu_mem(ad, 2); a.spend(5) }
+        86 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.alu_mem(ad, 2); a.spend(5) }
+        87 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.alu_mem(ad, 2); a.spend(6) }
+        88 => { a.alu_dpimm(2); a.spend(5) }
+        89 => { a.alu_xy(2); a.spend(5) }
+        90 => { let d = a.fetch8(); a.cmpw(a.read_dp_word(d)); a.spend(4) }
+        91 => { let d = a.fetch8(); a.rmw_dp(a.dp_idx(d, a.x), 1); a.spend(5) }
+        92 => { a.a = a.lsr8(a.a); a.spend(2) }
+        93 => { a.x = a.a; a.nz8(a.x); a.spend(2) }
+        94 => { let ad = a.fetch16(); a.cmp8(a.y, a.read_mem(ad)); a.spend(4) }
+        95 => { a.pc = a.fetch16(); a.spend(3) }
+        96 => { a.set_flag(SPC_C, false); a.spend(2) }
+        97 => { let lo = a.read_mem(65490).to_u16(); let hi = a.read_mem(65491).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        98 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 8); a.spend(4) }
+        99 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 8) != 0); a.spend(5) }
+        100 => { let d = a.fetch8(); a.alu_mem(a.dp(d), 3); a.spend(3) }
+        101 => { let ad = a.fetch16(); a.alu_mem(ad, 3); a.spend(4) }
+        102 => { a.alu_mem(a.dp(a.x), 3); a.spend(3) }
+        103 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.alu_mem(ad, 3); a.spend(6) }
+        104 => { let v = a.fetch8(); a.alu_mem_imm(v, 3); a.spend(2) }
+        105 => { a.alu_dpdp(3); a.spend(6) }
+        106 => { let p = a.bitop_addr(); if a.get_bit(p.0, p.1) { a.set_flag(SPC_C, false) }; a.spend(4) }
+        107 => { let d = a.fetch8(); a.rmw_dp(a.dp(d), 3); a.spend(4) }
+        108 => { let ad = a.fetch16(); a.rmw_dp(ad, 3); a.spend(5) }
+        109 => { a.push8(a.y); a.spend(4) }
+        110 => { let d = a.fetch8(); let ad = a.dp(d); let v = sub8(a.read_mem(ad), 1); a.write_mem(ad, v); a.branch(v != 0); a.spend(5) }
+        111 => { let lo = a.pull8().to_u16(); let hi = a.pull8().to_u16(); a.pc = lo | (hi << 8); a.spend(5) }
+        112 => { a.branch(a.flag(SPC_V)); a.spend(2) }
+        113 => { let lo = a.read_mem(65488).to_u16(); let hi = a.read_mem(65489).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        114 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 247); a.spend(4) }
+        115 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 8) == 0); a.spend(5) }
+        116 => { let d = a.fetch8(); a.alu_mem(a.dp_idx(d, a.x), 3); a.spend(4) }
+        117 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.alu_mem(ad, 3); a.spend(5) }
+        118 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.alu_mem(ad, 3); a.spend(5) }
+        119 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.alu_mem(ad, 3); a.spend(6) }
+        120 => { a.alu_dpimm(3); a.spend(5) }
+        121 => { a.alu_xy(3); a.spend(5) }
+        122 => { let d = a.fetch8(); a.addw(a.read_dp_word(d)); a.spend(5) }
+        123 => { let d = a.fetch8(); a.rmw_dp(a.dp_idx(d, a.x), 3); a.spend(5) }
+        124 => { a.a = a.ror8(a.a); a.spend(2) }
+        125 => { a.a = a.x; a.nz8(a.a); a.spend(2) }
+        126 => { let d = a.fetch8(); a.cmp8(a.y, a.read_mem(a.dp(d))); a.spend(3) }
+        127 => { a.psw = a.pull8(); let lo = a.pull8().to_u16(); let hi = a.pull8().to_u16(); a.pc = lo | (hi << 8); a.spend(6) }
+        128 => { a.set_flag(SPC_C, true); a.spend(2) }
+        129 => { let lo = a.read_mem(65486).to_u16(); let hi = a.read_mem(65487).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        130 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 16); a.spend(4) }
+        131 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 16) != 0); a.spend(5) }
+        132 => { let d = a.fetch8(); a.alu_mem(a.dp(d), 4); a.spend(3) }
+        133 => { let ad = a.fetch16(); a.alu_mem(ad, 4); a.spend(4) }
+        134 => { a.alu_mem(a.dp(a.x), 4); a.spend(3) }
+        135 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.alu_mem(ad, 4); a.spend(6) }
+        136 => { let v = a.fetch8(); a.alu_mem_imm(v, 4); a.spend(2) }
+        137 => { a.alu_dpdp(4); a.spend(6) }
+        138 => { let p = a.bitop_addr(); if a.get_bit(p.0, p.1) { a.set_flag(SPC_C, !a.flag(SPC_C)) }; a.spend(5) }
+        139 => { let d = a.fetch8(); a.rmw_dp(a.dp(d), 5); a.spend(4) }
+        140 => { let ad = a.fetch16(); a.rmw_dp(ad, 5); a.spend(5) }
+        141 => { a.y = a.fetch8(); a.nz8(a.y); a.spend(2) }
+        142 => { a.psw = a.pull8(); a.spend(4) }
+        143 => { let imm = a.fetch8(); let d = a.fetch8(); let ad = a.dp(d); let _ = a.read_mem(ad); a.write_mem(ad, imm); a.spend(5) }
+        144 => { a.branch(!a.flag(SPC_C)); a.spend(2) }
+        145 => { let lo = a.read_mem(65484).to_u16(); let hi = a.read_mem(65485).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        146 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 239); a.spend(4) }
+        147 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 16) == 0); a.spend(5) }
+        148 => { let d = a.fetch8(); a.alu_mem(a.dp_idx(d, a.x), 4); a.spend(4) }
+        149 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.alu_mem(ad, 4); a.spend(5) }
+        150 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.alu_mem(ad, 4); a.spend(5) }
+        151 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.alu_mem(ad, 4); a.spend(6) }
+        152 => { a.alu_dpimm(4); a.spend(5) }
+        153 => { a.alu_xy(4); a.spend(5) }
+        154 => { let d = a.fetch8(); a.subw(a.read_dp_word(d)); a.spend(5) }
+        155 => { let d = a.fetch8(); a.rmw_dp(a.dp_idx(d, a.x), 5); a.spend(5) }
+        156 => { a.a = sub8(a.a, 1); a.nz8(a.a); a.spend(2) }
+        157 => { a.x = a.sp; a.nz8(a.x); a.spend(2) }
+        158 => { a.div(); a.spend(12) }
+        159 => { a.a = ((a.a >> 4) | (a.a << 4)); a.nz8(a.a); a.spend(5) }
+        160 => { a.set_flag(SPC_I, true); a.spend(3) }
+        161 => { let lo = a.read_mem(65482).to_u16(); let hi = a.read_mem(65483).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        162 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 32); a.spend(4) }
+        163 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 32) != 0); a.spend(5) }
+        164 => { let d = a.fetch8(); a.alu_mem(a.dp(d), 5); a.spend(3) }
+        165 => { let ad = a.fetch16(); a.alu_mem(ad, 5); a.spend(4) }
+        166 => { a.alu_mem(a.dp(a.x), 5); a.spend(3) }
+        167 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.alu_mem(ad, 5); a.spend(6) }
+        168 => { let v = a.fetch8(); a.alu_mem_imm(v, 5); a.spend(2) }
+        169 => { a.alu_dpdp(5); a.spend(6) }
+        170 => { let p = a.bitop_addr(); a.set_flag(SPC_C, a.get_bit(p.0, p.1)); a.spend(4) }
+        171 => { let d = a.fetch8(); a.rmw_dp(a.dp(d), 4); a.spend(4) }
+        172 => { let ad = a.fetch16(); a.rmw_dp(ad, 4); a.spend(5) }
+        173 => { let v = a.fetch8(); a.cmp8(a.y, v); a.spend(2) }
+        174 => { a.a = a.pull8(); a.spend(4) }
+        175 => { a.write_mem(a.dp(a.x), a.a); a.x = add8(a.x, 1); a.spend(4) }
+        176 => { a.branch(a.flag(SPC_C)); a.spend(2) }
+        177 => { let lo = a.read_mem(65480).to_u16(); let hi = a.read_mem(65481).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        178 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 223); a.spend(4) }
+        179 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 32) == 0); a.spend(5) }
+        180 => { let d = a.fetch8(); a.alu_mem(a.dp_idx(d, a.x), 5); a.spend(4) }
+        181 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.alu_mem(ad, 5); a.spend(5) }
+        182 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.alu_mem(ad, 5); a.spend(5) }
+        183 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.alu_mem(ad, 5); a.spend(6) }
+        184 => { a.alu_dpimm(5); a.spend(5) }
+        185 => { a.alu_xy(5); a.spend(5) }
+        186 => { let d = a.fetch8(); let v = a.read_dp_word(d); a.set_ya(v); a.nz16(v); a.spend(5) }
+        187 => { let d = a.fetch8(); a.rmw_dp(a.dp_idx(d, a.x), 4); a.spend(5) }
+        188 => { a.a = add8(a.a, 1); a.nz8(a.a); a.spend(2) }
+        189 => { a.sp = a.x; a.spend(2) }
+        190 => { a.das(); a.spend(3) }
+        191 => { a.a = a.read_mem(a.dp(a.x)); a.nz8(a.a); a.x = add8(a.x, 1); a.spend(4) }
+        192 => { a.set_flag(SPC_I, false); a.spend(3) }
+        193 => { let lo = a.read_mem(65478).to_u16(); let hi = a.read_mem(65479).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        194 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 64); a.spend(4) }
+        195 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 64) != 0); a.spend(5) }
+        196 => { let d = a.fetch8(); let ad = a.dp(d); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(4) }
+        197 => { let ad = a.fetch16(); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(5) }
+        198 => { let ad = a.dp(a.x); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(4) }
+        199 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(7) }
+        200 => { let v = a.fetch8(); a.cmp8(a.x, v); a.spend(2) }
+        201 => { let ad = a.fetch16(); let _ = a.read_mem(ad); a.write_mem(ad, a.x); a.spend(5) }
+        202 => { let p = a.bitop_addr(); let v = a.read_mem(p.0); let nv = if a.flag(SPC_C) { v | (1u8 << p.1) } else { v & ((1u8 << p.1) ^ 0xff) }; a.write_mem(p.0, nv); a.spend(6) }
+        203 => { let d = a.fetch8(); let ad = a.dp(d); let _ = a.read_mem(ad); a.write_mem(ad, a.y); a.spend(4) }
+        204 => { let ad = a.fetch16(); let _ = a.read_mem(ad); a.write_mem(ad, a.y); a.spend(5) }
+        205 => { a.x = a.fetch8(); a.nz8(a.x); a.spend(2) }
+        206 => { a.x = a.pull8(); a.spend(4) }
+        207 => { a.mul(); a.spend(9) }
+        208 => { a.branch(!a.flag(SPC_Z)); a.spend(2) }
+        209 => { let lo = a.read_mem(65476).to_u16(); let hi = a.read_mem(65477).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        210 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 191); a.spend(4) }
+        211 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 64) == 0); a.spend(5) }
+        212 => { let d = a.fetch8(); let ad = a.dp_idx(d, a.x); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(5) }
+        213 => { let ad = add16(a.fetch16(), a.x.to_u16()); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(6) }
+        214 => { let ad = add16(a.fetch16(), a.y.to_u16()); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(6) }
+        215 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); let _ = a.read_mem(ad); a.write_mem(ad, a.a); a.spend(7) }
+        216 => { let d = a.fetch8(); let ad = a.dp(d); let _ = a.read_mem(ad); a.write_mem(ad, a.x); a.spend(4) }
+        217 => { let d = a.fetch8(); let ad = a.dp_idx(d, a.y); let _ = a.read_mem(ad); a.write_mem(ad, a.x); a.spend(5) }
+        218 => { let d = a.fetch8(); a.write_dp_word(d, a.ya()); a.spend(5) }
+        219 => { let d = a.fetch8(); let ad = a.dp_idx(d, a.x); let _ = a.read_mem(ad); a.write_mem(ad, a.y); a.spend(5) }
+        220 => { a.y = sub8(a.y, 1); a.nz8(a.y); a.spend(2) }
+        221 => { a.a = a.y; a.nz8(a.a); a.spend(2) }
+        222 => { let d = a.fetch8(); let v = a.read_mem(a.dp_idx(d, a.x)); a.branch(a.a != v); a.spend(6) }
+        223 => { a.daa(); a.spend(3) }
+        224 => { a.set_flag(SPC_V, false); a.set_flag(SPC_H, false); a.spend(2) }
+        225 => { let lo = a.read_mem(65474).to_u16(); let hi = a.read_mem(65475).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        226 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v | 128); a.spend(4) }
+        227 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 128) != 0); a.spend(5) }
+        228 => { let d = a.fetch8(); a.a = a.read_mem(a.dp(d)); a.nz8(a.a); a.spend(3) }
+        229 => { let ad = a.fetch16(); a.a = a.read_mem(ad); a.nz8(a.a); a.spend(4) }
+        230 => { a.a = a.read_mem(a.dp(a.x)); a.nz8(a.a); a.spend(3) }
+        231 => { let d = a.fetch8(); let ad = a.read_dp_word(add8(d, a.x)); a.a = a.read_mem(ad); a.nz8(a.a); a.spend(6) }
+        232 => { a.a = a.fetch8(); a.nz8(a.a); a.spend(2) }
+        233 => { let ad = a.fetch16(); a.x = a.read_mem(ad); a.nz8(a.x); a.spend(4) }
+        234 => { let p = a.bitop_addr(); let v = a.read_mem(p.0); a.write_mem(p.0, v ^ (1u8 << p.1)); a.spend(5) }
+        235 => { let d = a.fetch8(); a.y = a.read_mem(a.dp(d)); a.nz8(a.y); a.spend(3) }
+        236 => { let ad = a.fetch16(); a.y = a.read_mem(ad); a.nz8(a.y); a.spend(4) }
+        237 => { a.set_flag(SPC_C, !a.flag(SPC_C)); a.spend(3) }
+        238 => { a.y = a.pull8(); a.spend(4) }
+        239 => { a.halted = true; a.spend(3) }
+        240 => { a.branch(a.flag(SPC_Z)); a.spend(2) }
+        241 => { let lo = a.read_mem(65472).to_u16(); let hi = a.read_mem(65473).to_u16(); a.call(lo | (hi << 8)); a.spend(8) }
+        242 => { let d = a.fetch8(); let ad = a.dp(d); let v = a.read_mem(ad); a.write_mem(ad, v & 127); a.spend(4) }
+        243 => { let d = a.fetch8(); let v = a.read_mem(a.dp(d)); a.branch((v & 128) == 0); a.spend(5) }
+        244 => { let d = a.fetch8(); a.a = a.read_mem(a.dp_idx(d, a.x)); a.nz8(a.a); a.spend(4) }
+        245 => { let ad = add16(a.fetch16(), a.x.to_u16()); a.a = a.read_mem(ad); a.nz8(a.a); a.spend(5) }
+        246 => { let ad = add16(a.fetch16(), a.y.to_u16()); a.a = a.read_mem(ad); a.nz8(a.a); a.spend(5) }
+        247 => { let d = a.fetch8(); let ad = add16(a.read_dp_word(d), a.y.to_u16()); a.a = a.read_mem(ad); a.nz8(a.a); a.spend(6) }
+        248 => { let d = a.fetch8(); a.x = a.read_mem(a.dp(d)); a.nz8(a.x); a.spend(3) }
+        249 => { let d = a.fetch8(); a.x = a.read_mem(a.dp_idx(d, a.y)); a.nz8(a.x); a.spend(4) }
+        250 => { let src = a.fetch8(); let dst = a.fetch8(); let v = a.read_mem(a.dp(src)); a.write_mem(a.dp(dst), v); a.spend(5) }
+        251 => { let d = a.fetch8(); a.y = a.read_mem(a.dp_idx(d, a.x)); a.nz8(a.y); a.spend(4) }
+        252 => { a.y = add8(a.y, 1); a.nz8(a.y); a.spend(2) }
+        253 => { a.y = a.a; a.nz8(a.y); a.spend(2) }
+        254 => { a.y = sub8(a.y, 1); a.branch(a.y != 0); a.spend(4) }
+        255 => { a.stopped = true; a.spend(3) }
+    }
+}

@@ -8,12 +8,13 @@ extern service Hold {
 pub struct Session {
     pub cpu: blood10do.Cpu
     pub bus: blood10do.Bus
+    pub spc: blood10do.Apu
 }
 
 pub fn Session.new() -> Session {
     let cpu = blood10do.Cpu.new()
     cpu.trace = true
-    Session { cpu, bus: blood10do.Bus.flat() }
+    Session { cpu, bus: blood10do.Bus.flat(), spc: blood10do.Apu.flat_ram() }
 }
 
 priv fn handle() -> u64 needs { Hold } { Hold.get_handle() }
@@ -153,4 +154,72 @@ pub fn cycle_pins(i: u32) -> u32 needs { Hold } {
     let v = if i.to_u64() < s.cpu.cyc_pins.len() { s.cpu.cyc_pins[i.to_u64()].to_u32() } else { 0 }
     std.hot.box_put<Session>(h, move s)
     v
+}
+
+@export("sst_spc_reset")
+pub fn spc_reset() needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    s.spc = blood10do.Apu.flat_ram()
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_spc_set_reg")
+pub fn spc_set_reg(which: u32, value: u32) needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    match which {
+        0 => { s.spc.pc = value.to_u16() }
+        1 => { s.spc.a = value.to_u8() }
+        2 => { s.spc.x = value.to_u8() }
+        3 => { s.spc.y = value.to_u8() }
+        4 => { s.spc.sp = value.to_u8() }
+        5 => { s.spc.psw = value.to_u8() }
+        _ => {}
+    }
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_spc_get_reg")
+pub fn spc_get_reg(which: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = match which {
+        0 => s.spc.pc.to_u32(),
+        1 => s.spc.a.to_u32(),
+        2 => s.spc.x.to_u32(),
+        3 => s.spc.y.to_u32(),
+        4 => s.spc.sp.to_u32(),
+        5 => s.spc.psw.to_u32(),
+        _ => 0u32,
+    }
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_spc_poke")
+pub fn spc_poke(addr: u32, val: u32) needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    s.spc.aram[(addr & 0xffff).to_u64()] = val.to_u8()
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_spc_peek")
+pub fn spc_peek(addr: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = s.spc.aram[(addr & 0xffff).to_u64()].to_u32()
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_spc_step")
+pub fn spc_step() needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    s.spc.halted = false
+    s.spc.stopped = false
+    s.spc.step()
+    std.hot.box_put<Session>(h, move s)
 }

@@ -1,7 +1,6 @@
-/// Clean-room SNES CPU I/O, math, joypad, NMI/IRQ, and a temporary APU IPL stub.
-/// Sources: SNESdev wiki MMIO registers, Standard controller, Booting the SPC700.
-/// The APU ports implement only the public IPL handshake so games do not stall
-/// before Phase 3 lands a real SPC700/DSP.
+/// Clean-room SNES CPU I/O, math, joypad, and NMI/IRQ.
+/// Sources: SNESdev wiki MMIO registers and Standard controller.
+/// APU ports $2140-$2143 are owned by the live SPC700 in `spc.blood`.
 namespace blood10do
 
 pub struct Io {
@@ -28,9 +27,6 @@ pub struct Io {
     pub nmi_enable: bool
     pub nmi_latched: bool
     pub irq_mode: u8
-    pub apu_out: Vec<u8>
-    pub apu_in: Vec<u8>
-    pub apu_state: u8
 }
 
 pub fn Io.new() -> Io {
@@ -58,9 +54,6 @@ pub fn Io.new() -> Io {
         nmi_enable: false,
         nmi_latched: false,
         irq_mode: 0,
-        apu_out: Vec.filled<u8>(4, 0),
-        apu_in: Vec.filled<u8>(4, 0),
-        apu_state: 0,
     }
 }
 
@@ -74,15 +67,6 @@ pub fn Io.reset(mut io: Io) {
     io.vblank = false
     io.hblank = false
     io.autojoy = false
-    io.apu_out[0] = 0xaa
-    io.apu_out[1] = 0xbb
-    io.apu_out[2] = 0
-    io.apu_out[3] = 0
-    io.apu_in[0] = 0
-    io.apu_in[1] = 0
-    io.apu_in[2] = 0
-    io.apu_in[3] = 0
-    io.apu_state = 0
 }
 
 priv fn host_to_snes(mask: u32) -> u16 {
@@ -140,9 +124,7 @@ priv fn Io.serial_read(mut io: Io, port: u64) -> u8 {
 
 pub fn Io.read(mut io: Io, addr: u16, open_bus: u8) -> u8 {
     let a = addr
-    if a >= 0x2140 && a <= 0x217f {
-        io.apu_out[((a - 0x2140) & 3).to_u64()]
-    } else if a == 0x4016 {
+    if a == 0x4016 {
         (open_bus & 0xfc) | io.serial_read(0)
     } else if a == 0x4017 {
         (open_bus & 0xe0) | 0x1c | io.serial_read(1)
@@ -180,19 +162,7 @@ pub fn Io.read(mut io: Io, addr: u16, open_bus: u8) -> u8 {
 
 pub fn Io.write(mut io: Io, addr: u16, val: u8) {
     let a = addr
-    if a >= 0x2140 && a <= 0x217f {
-        let i = ((a - 0x2140) & 3).to_u64()
-        io.apu_in[i] = val
-        // Temporary IPL stub: echo the CPU kick/index on APUIO0.
-        if i == 0 {
-            if io.apu_state == 0 && val == 0xcc {
-                io.apu_out[0] = 0xcc
-                io.apu_state = 1
-            } else if io.apu_state != 0 {
-                io.apu_out[0] = val
-            }
-        }
-    } else if a == 0x4016 {
+    if a == 0x4016 {
         let strobe = (val & 1) != 0
         if strobe || io.joy_strobe { io.latch_joy() }
         io.joy_strobe = strobe
