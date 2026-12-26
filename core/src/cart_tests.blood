@@ -1,0 +1,139 @@
+namespace blood10do
+
+priv fn fill_header(mut rom: Vec<u8>, off: u64, title0: u8, map_mode: u8, cart_type: u8, rom_code: u8, ram_code: u8, reset: u16) {
+    let i: u64 = 0
+    while i < 21 {
+        rom[off + i] = if i == 0 { title0 } else { ' ' }
+        i += 1
+    }
+    rom[off + 0x15] = map_mode
+    rom[off + 0x16] = cart_type
+    rom[off + 0x17] = rom_code
+    rom[off + 0x18] = ram_code
+    rom[off + 0x19] = 1
+    rom[off + 0x1c] = 0xff
+    rom[off + 0x1d] = 0xff
+    rom[off + 0x1e] = 0x00
+    rom[off + 0x1f] = 0x00
+    rom[off + 0x3c] = reset.to_u8()
+    rom[off + 0x3d] = (reset >> 8).to_u8()
+}
+
+priv fn make_lorom(ram_code: u8, cart_type: u8) -> Vec<u8> {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    fill_header(mut rom, 0x7fc0, 'L', 0x20, cart_type, 8, ram_code, 0x8000)
+    rom[0] = 0x78
+    rom
+}
+
+priv fn make_hirom(ram_code: u8) -> Vec<u8> {
+    let rom = Vec.filled<u8>(0x10000, 0)
+    fill_header(mut rom, 0xffc0, 'H', 0x21, 0, 8, ram_code, 0x8000)
+    rom[0x8000] = 0x78
+    rom
+}
+
+test "SMC header is stripped only when length modulo 1024 is 512" {
+    let body = make_lorom(0, 0)
+    let raw = Vec.filled<u8>(512 + body.len(), 0xaa)
+    let i: u64 = 0
+    while i < body.len() {
+        raw[512 + i] = body[i]
+        i += 1
+    }
+    let cart = Cart.parse(raw.view_of())
+    assert cart.header_stripped
+    assert cart.rom_len == body.len()
+    assert cart.mapper == MAP_LOROM
+    let plain = Cart.parse(body.view_of())
+    assert !plain.header_stripped
+    assert plain.rom_len == body.len()
+}
+
+test "LoROM header is scored above HiROM on a 32 KiB image" {
+    let rom = make_lorom(0, 0)
+    let cart = Cart.parse(rom.view_of())
+    assert cart.mapper == MAP_LOROM
+    assert cart.reset_vector == 0x8000
+    assert cart.title[0] == 'L'
+    assert cart.supported
+}
+
+test "HiROM header is scored on a 64 KiB image" {
+    let rom = make_hirom(0)
+    let cart = Cart.parse(rom.view_of())
+    assert cart.mapper == MAP_HIROM
+    assert cart.title[0] == 'H'
+    assert cart.supported
+}
+
+test "ExHiROM header at 0x40FFC0 wins on a 4 MiB plus image" {
+    let rom = Vec.filled<u8>(0x410000, 0)
+    fill_header(mut rom, 0x40ffc0, 'E', 0x25, 0, 13, 0, 0x8000)
+    rom[0x408000] = 0x78
+    let cart = Cart.parse(rom.view_of())
+    assert cart.mapper == MAP_EXHIROM
+    assert cart.title[0] == 'E'
+}
+
+test "LoROM maps bank 00:8000 to file offset 0 and mirrors 3 MiB dumps" {
+    let rom = Vec.filled<u8>(0x300000, 0)
+    fill_header(mut rom, 0x7fc0, 'M', 0x20, 0, 12, 0, 0x8000)
+    rom[0] = 0x11
+    rom[0x200000] = 0x22
+    rom[0x2fffff] = 0x33
+    let cart = Cart.parse(rom.view_of())
+    assert cart.mapper == MAP_LOROM
+    let a = cart.read(0x008000)
+    assert a is .Some(v) && v == 0x11
+    // 3 MiB window: 4 MiB mirror. Linear 0x380000 repeats the last 1 MiB.
+    assert rom_mirror(0x380000, 0x300000) == 0x280000
+    assert rom_mirror(0x200000, 0x300000) == 0x200000
+    assert rom_mirror(0x300000, 0x300000) == 0x200000
+}
+
+test "HiROM maps C0:0000 to file offset 0" {
+    let rom = make_hirom(0)
+    rom[0] = 0x44
+    rom[0x8000] = 0x78
+    let cart = Cart.parse(rom.view_of())
+    let a = cart.read(0xc00000)
+    assert a is .Some(v) && v == 0x44
+    let b = cart.read(0x008000)
+    assert b is .Some(v) && v == 0x78
+}
+
+test "LoROM SRAM sits at 70:0000 and wraps by chip size" {
+    let rom = make_lorom(1, 0x02)
+    let cart = Cart.parse(rom.view_of())
+    assert cart.sram.len() == 2048
+    assert cart.write(0x700000, 0x5a)
+    let v = cart.read(0x700000)
+    assert v is .Some(b) && b == 0x5a
+    let mirrored = cart.read(0x700800)
+    assert mirrored is .Some(b) && b == 0x5a
+}
+
+test "HiROM SRAM sits at 20:6000" {
+    let rom = make_hirom(1)
+    let cart = Cart.parse(rom.view_of())
+    assert cart.sram.len() == 2048
+    assert cart.write(0x206000, 0xa5)
+    let v = cart.read(0x206000)
+    assert v is .Some(b) && b == 0xa5
+}
+
+test "coprocessor cartridges parse and are flagged unsupported" {
+    let rom = make_lorom(0, 0x03)
+    let cart = Cart.parse(rom.view_of())
+    assert cart.loaded
+    assert cart.coprocessor
+    assert !cart.supported
+}
+
+test "empty input does not panic" {
+    let empty: Vec<u8> = []
+    let cart = Cart.parse(empty.view_of())
+    assert !cart.loaded
+    assert cart.rom_len == 0
+}

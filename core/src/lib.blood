@@ -31,6 +31,9 @@ pub struct Machine {
     pub input: u32
     pub frame: u64
     pub rom_len: u64
+    pub cart: Cart
+    pub bus: Bus
+    pub cpu: Cpu
 }
 
 pub fn Machine.new() -> Machine {
@@ -41,13 +44,26 @@ pub fn Machine.new() -> Machine {
         input: 0,
         frame: 0,
         rom_len: 0,
+        cart: Cart.empty(),
+        bus: Bus.snes(),
+        cpu: Cpu.new(),
     }
 }
 
-/// Phase 0 records the byte count and does not execute the image.
+/// Parse a local ROM image. Coprocessor carts load and stay flagged unsupported.
 pub fn Machine.load_rom(mut m: Machine, rom: [u8]) -> u32 {
     m.rom_len = rom.len()
-    0
+    if rom.len() == 0 { return LOAD_EMPTY }
+    m.cart = Cart.parse(rom)
+    m.bus.cart = m.cart.clone()
+    if m.cart.sram.len() > 0 {
+        m.sram = m.cart.sram.clone()
+    } else {
+        m.sram = Vec.filled<u8>(SRAM_LEN, 0)
+    }
+    if m.cart.coprocessor { return LOAD_COPROCESSOR }
+    if !m.cart.loaded || m.cart.mapper == MAP_UNKNOWN { return LOAD_UNPARSED }
+    LOAD_OK
 }
 
 pub fn Machine.set_input(mut m: Machine, mask: u32) {

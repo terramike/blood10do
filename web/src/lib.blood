@@ -101,3 +101,75 @@ pub fn sram_len() -> u32 needs { Hold } {
     std.hot.box_put<blood10do.Machine>(h, move m)
     n
 }
+
+@export("snes_cart_mapper")
+pub fn cart_mapper() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.cart.mapper.to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_cart_raw_len")
+pub fn cart_raw_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.cart.raw_len.to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_cart_rom_len")
+pub fn cart_rom_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.cart.rom_len.to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_cart_header_stripped")
+pub fn cart_header_stripped() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = if m.cart.header_stripped { 1u32 } else { 0u32 }
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_cart_coprocessor")
+pub fn cart_coprocessor() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = if m.cart.coprocessor { 1u32 } else { 0u32 }
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_cart_supported")
+pub fn cart_supported() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = if m.cart.supported { 1u32 } else { 0u32 }
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_cart_title_ptr")
+pub fn cart_title_ptr() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let p = Hold.slice_ptr(m.cart.title.view_of())
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    p
+}
+
+@export("snes_cart_title_len")
+pub fn cart_title_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.cart.title.len().to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}

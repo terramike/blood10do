@@ -1,0 +1,68 @@
+namespace blood10do
+
+priv fn boot_flat() -> (Cpu, Bus) {
+    let cpu = Cpu.new()
+    let bus = Bus.flat()
+    cpu.e = false
+    cpu.p = FLAG_M | FLAG_X | FLAG_I
+    cpu.pbr = 0
+    cpu.pc = 0x8000
+    (cpu, bus)
+}
+
+test "LDA immediate 8-bit loads A and sets Z/N" {
+    let pair = boot_flat()
+    let cpu = pair.0
+    let bus = pair.1
+    bus.poke(0x8000, 0xa9)
+    bus.poke(0x8001, 0x00)
+    cpu.step(mut bus)
+    assert (cpu.a & 0xff) == 0
+    assert (cpu.p & FLAG_Z) != 0
+    bus.poke(0x8002, 0xa9)
+    bus.poke(0x8003, 0x80)
+    cpu.step(mut bus)
+    assert (cpu.a & 0xff) == 0x80
+    assert (cpu.p & FLAG_N) != 0
+}
+
+test "XCE enters native mode and REP widens registers" {
+    let cpu = Cpu.new()
+    let bus = Bus.flat()
+    cpu.pbr = 0
+    cpu.pc = 0x8000
+    bus.poke(0x8000, 0x18)
+    bus.poke(0x8001, 0xfb)
+    bus.poke(0x8002, 0xc2)
+    bus.poke(0x8003, 0x30)
+    cpu.step(mut bus)
+    cpu.step(mut bus)
+    assert !cpu.e
+    cpu.step(mut bus)
+    assert (cpu.p & FLAG_M) == 0
+    assert (cpu.p & FLAG_X) == 0
+}
+
+test "SNES bus reads WRAM mirror and LoROM cart" {
+    let bus = Bus.snes()
+    bus.write(0x7e0010, 0x5a)
+    assert bus.read(0x000010) == 0x5a
+    let rom = Vec.filled<u8>(0x8000, 0)
+    rom[0] = 0x78
+    rom[0x7fc0] = 'L'
+    let i: u64 = 1
+    while i < 21 {
+        rom[0x7fc0 + i] = ' '
+        i += 1
+    }
+    rom[0x7fd5] = 0x20
+    rom[0x7fd6] = 0
+    rom[0x7fd7] = 8
+    rom[0x7fdc] = 0xff
+    rom[0x7fdd] = 0xff
+    rom[0x7ffc] = 0x00
+    rom[0x7ffd] = 0x80
+    bus.cart = Cart.parse(rom.view_of())
+    assert bus.cart.mapper == MAP_LOROM
+    assert bus.read(0x008000) == 0x78
+}

@@ -1,0 +1,13 @@
+/// Native SingleStepTests/65816 harness. Caps stay empty: the Python runner owns files.
+Package {
+    name: "blood10do.sst"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "blood10do", caps: [] }]
+    ffi: Ffi {
+        symbols: ["sst_*"]
+        common: Link {
+            c_sources: ["hold.c"]
+        }
+    }
+}

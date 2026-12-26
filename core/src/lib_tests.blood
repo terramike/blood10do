@@ -63,7 +63,7 @@ test "load_rom records length and does not change the framebuffer size" {
     let m = Machine.new()
     let rom: Vec<u8> = [1, 2, 3, 4]
     let rc = m.load_rom(rom.view_of())
-    assert rc == 0
+    assert rc == LOAD_UNPARSED
     assert m.rom_len == 4
     assert m.fb.len() == FB_LEN
 }

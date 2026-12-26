@@ -1,0 +1,158 @@
+/// CPU bus. Flat 16 MiB RAM is for SingleStepTests/65816.
+/// The SNES map is WRAM + cartridge + I/O stubs for Phase 1.
+namespace blood10do
+
+pub const BUS_FLAT: u8 = 0
+pub const BUS_SNES: u8 = 1
+pub const WRAM_LEN: u64 = 128 * 1024
+pub const FLAT_LEN: u64 = 16 * 1024 * 1024
+
+pub struct Bus {
+    pub kind: u8
+    pub mem: Vec<u8>
+    pub wram: Vec<u8>
+    pub cart: Cart
+    pub open_bus: u8
+    pub wram_addr: u32
+}
+
+pub fn Bus.flat() -> Bus {
+    Bus {
+        kind: BUS_FLAT,
+        mem: Vec.filled<u8>(FLAT_LEN, 0),
+        wram: [],
+        cart: Cart.empty(),
+        open_bus: 0,
+        wram_addr: 0,
+    }
+}
+
+pub fn Bus.snes() -> Bus {
+    Bus {
+        kind: BUS_SNES,
+        mem: [],
+        wram: Vec.filled<u8>(WRAM_LEN, 0),
+        cart: Cart.empty(),
+        open_bus: 0,
+        wram_addr: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn bank_of(addr: u32) -> u32 { (addr >> 16) & 0xff }
+
+priv fn off_of(addr: u32) -> u32 { addr & 0xffff }
+
+priv fn snes_is_wram(addr: u32) -> bool {
+    let bank = bank_of(addr)
+    let off = off_of(addr)
+    if bank == 0x7e || bank == 0x7f { return true }
+    (bank <= 0x3f || (bank >= 0x80 && bank <= 0xbf)) && off <= 0x1fff
+}
+
+priv fn snes_wram_index(addr: u32) -> u64 {
+    let bank = bank_of(addr)
+    let off = off_of(addr)
+    if bank == 0x7e { return off.to_u64() }
+    if bank == 0x7f { return 0x10000 + off.to_u64() }
+    off.to_u64()
+}
+
+priv fn snes_is_io(addr: u32) -> bool {
+    let bank = bank_of(addr)
+    let off = off_of(addr)
+    (bank <= 0x3f || (bank >= 0x80 && bank <= 0xbf)) && off >= 0x2000 && off <= 0x5fff
+}
+
+pub fn Bus.read(mut b: Bus, addr: u32) -> u8 {
+    let a = addr & 0xffffff
+    if b.kind == BUS_FLAT {
+        let i = a.to_u64()
+        if i < b.mem.len() {
+            b.open_bus = b.mem[i]
+            return b.open_bus
+        }
+        return b.open_bus
+    }
+    if snes_is_wram(a) {
+        let i = snes_wram_index(a)
+        if i < b.wram.len() {
+            b.open_bus = b.wram[i]
+            return b.open_bus
+        }
+    }
+    if snes_is_io(a) {
+        // Phase 1 I/O stubs: open bus. WRAM data port $2180 is live.
+        let off = off_of(a)
+        if off == 0x2180 {
+            let i = (b.wram_addr & 0x1ffff).to_u64()
+            if i < b.wram.len() {
+                b.open_bus = b.wram[i]
+                b.wram_addr = (b.wram_addr + 1) & 0x1ffff
+                return b.open_bus
+            }
+        }
+        return b.open_bus
+    }
+    let hit = b.cart.read(a)
+    if hit is .Some(v) {
+        b.open_bus = v
+        return v
+    }
+    b.open_bus
+}
+
+pub fn Bus.write(mut b: Bus, addr: u32, val: u8) {
+    let a = addr & 0xffffff
+    b.open_bus = val
+    if b.kind == BUS_FLAT {
+        let i = a.to_u64()
+        if i < b.mem.len() { b.mem[i] = val }
+        return
+    }
+    if snes_is_wram(a) {
+        let i = snes_wram_index(a)
+        if i < b.wram.len() { b.wram[i] = val }
+        return
+    }
+    if snes_is_io(a) {
+        let off = off_of(a)
+        if off == 0x2180 {
+            let i = (b.wram_addr & 0x1ffff).to_u64()
+            if i < b.wram.len() { b.wram[i] = val }
+            b.wram_addr = (b.wram_addr + 1) & 0x1ffff
+            return
+        }
+        if off == 0x2181 { b.wram_addr = (b.wram_addr & 0x1ff00) | val.to_u32(); return }
+        if off == 0x2182 { b.wram_addr = (b.wram_addr & 0x100ff) | (val.to_u32() << 8); return }
+        if off == 0x2183 { b.wram_addr = (b.wram_addr & 0x0ffff) | ((val.to_u32() & 1) << 16); return }
+        return
+    }
+    let _ = b.cart.write(a, val)
+}
+
+pub fn Bus.poke(mut b: Bus, addr: u32, val: u8) {
+    let a = addr & 0xffffff
+    if b.kind == BUS_FLAT {
+        let i = a.to_u64()
+        if i < b.mem.len() { b.mem[i] = val }
+        return
+    }
+    b.write(a, val)
+}
+
+pub fn Bus.peek(b: Bus, addr: u32) -> u8 {
+    let a = addr & 0xffffff
+    if b.kind == BUS_FLAT {
+        let i = a.to_u64()
+        if i < b.mem.len() { return b.mem[i] }
+        return 0
+    }
+    if snes_is_wram(a) {
+        let i = snes_wram_index(a)
+        if i < b.wram.len() { return b.wram[i] }
+    }
+    let hit = b.cart.read(a)
+    if hit is .Some(v) { return v }
+    0
+}

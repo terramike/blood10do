@@ -1,6 +1,6 @@
 # blood10do specification
 
-Status: Phase 0. Date: 2026-12-26. Toolchain pin: Blood 0.0.23.
+Status: Phase 1. Date: 2026-12-26. Toolchain pin: Blood 0.0.23.
 
 blood10do is a SNES emulator written in Blood and shipped as a static browser page. The core is clean-room. LakeSnes is a behavioral oracle only. No LakeSnes source, and no other emulator source, enters this tree.
 
@@ -116,9 +116,9 @@ A passing sample is evidence. A passing sample is not a proof of cycle accuracy.
 
 **Phase 0.** Spec, MIT license, `caps: []` packages, zero-import wasm spike, static browser shell, import checker. This document and PR #1.
 
-**Phase 1.** Clean-room 65C816 interpreter, bus, and LoROM mapping. Run `SingleStepTests/65816`. Framebuffer still comes from a stub PPU or a simple VRAM dump if the PPU is not ready.
+**Phase 1.** Clean-room 65C816 interpreter, bus, and cartridge loader for LoROM, HiROM, and ExHiROM, including SRAM windows and coprocessor rejection. Run `SingleStepTests/65816`. Framebuffer still comes from the Phase 0 test pattern until the PPU is ready.
 
-**Phase 2.** PPU and APU sufficient for a visible, audible frame. HiROM and ExHiROM. SRAM. Run selected `undisbeliever/snes-test-roms` images locally.
+**Phase 2.** PPU and APU sufficient for a visible, audible frame. Run selected `undisbeliever/snes-test-roms` images locally.
 
 **Phase 3.** Timing and edge cases. Compare selected traces against LakeSnes as an oracle, without copying LakeSnes code. Add tribunal properties for mapper bounds, framebuffer size, and ABI stability.
 

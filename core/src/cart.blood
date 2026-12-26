@@ -1,0 +1,443 @@
+/// Clean-room SNES cartridge loader.
+/// Sources: SNESdev wiki ROM header / ROM file formats / Memory map, fullsnes cartridge notes.
+/// SMC copier headers are stripped only when `len % 1024 == 512`. File extensions are ignored.
+namespace blood10do
+
+pub const MAP_UNKNOWN: u8 = 0
+pub const MAP_LOROM: u8 = 1
+pub const MAP_HIROM: u8 = 2
+pub const MAP_EXHIROM: u8 = 3
+
+pub const LOAD_OK: u32 = 0
+pub const LOAD_EMPTY: u32 = 1
+pub const LOAD_COPROCESSOR: u32 = 2
+pub const LOAD_UNPARSED: u32 = 3
+
+pub struct Cart {
+    pub rom: Vec<u8>
+    pub sram: Vec<u8>
+    pub title: Vec<u8>
+    pub mapper: u8
+    pub map_mode: u8
+    pub cart_type: u8
+    pub rom_size_code: u8
+    pub sram_size_code: u8
+    pub country: u8
+    pub checksum: u16
+    pub complement: u16
+    pub reset_vector: u16
+    pub raw_len: u64
+    pub rom_len: u64
+    pub header_stripped: bool
+    pub checksum_ok: bool
+    pub coprocessor: bool
+    pub supported: bool
+    pub loaded: bool
+    pub header_score: i32
+}
+
+pub fn Cart.empty() -> Cart {
+    Cart {
+        rom: [],
+        sram: [],
+        title: Vec.filled<u8>(21, ' '),
+        mapper: MAP_UNKNOWN,
+        map_mode: 0,
+        cart_type: 0,
+        rom_size_code: 0,
+        sram_size_code: 0,
+        country: 0,
+        checksum: 0,
+        complement: 0,
+        reset_vector: 0,
+        raw_len: 0,
+        rom_len: 0,
+        header_stripped: false,
+        checksum_ok: false,
+        coprocessor: false,
+        supported: false,
+        loaded: false,
+        header_score: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+priv fn read_u8(rom: [u8], off: u64) -> u8 {
+    if off >= rom.len() { 0 } else { rom[off] }
+}
+
+priv fn read_u16(rom: [u8], off: u64) -> u16 {
+    let lo = read_u8(rom, off).to_u16()
+    let hi = read_u8(rom, off + 1).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn is_pow2(n: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+priv fn largest_pow2_le(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let p: u64 = 1
+    while (p << 1) != 0 && (p << 1) <= n {
+        p = p << 1
+    }
+    p
+}
+
+priv fn smallest_pow2_ge(n: u64) -> u64 {
+    if n <= 1 { return 1 }
+    if is_pow2(n) { return n }
+    largest_pow2_le(n) << 1
+}
+
+/// Map a linear address into a ROM image, including non-power-of-two dumps.
+/// SNESdev: take the largest power-of-two prefix, then repeat the remainder
+/// (padded to a power of two) until the window is filled.
+@overflow(wrap)
+pub fn rom_mirror(addr: u64, rom_len: u64) -> u64 {
+    if rom_len == 0 { return 0 }
+    if is_pow2(rom_len) { return addr & (rom_len - 1) }
+    let first = largest_pow2_le(rom_len)
+    let rest = rom_len - first
+    let rest_pow = smallest_pow2_ge(rest)
+    let window = first << 1
+    let a = addr & (window - 1)
+    if a < first { return a }
+    let rel = a - first
+    let chunk = rel & (rest_pow - 1)
+    if chunk < rest { first + chunk } else { first + (chunk % rest) }
+}
+
+priv fn header_map_matches(mapper: u8, map_mode: u8) -> bool {
+    let mode = map_mode & 0x0f
+    match mapper {
+        MAP_LOROM => mode == 0 || mode == 2 || mode == 3,
+        MAP_HIROM => mode == 1 || mode == 0x0a,
+        MAP_EXHIROM => mode == 5,
+        _ => false,
+    }
+}
+
+priv fn title_score(rom: [u8], off: u64) -> i32 {
+    let score: i32 = 0
+    let i: u64 = 0
+    while i < 21 {
+        let b = read_u8(rom, off + i)
+        if b == 0 || (b >= 0x20 && b <= 0x7e) || b >= 0xa0 {
+            score += 1
+        } else {
+            score -= 2
+        }
+        i += 1
+    }
+    score
+}
+
+priv fn plausible_reset_opcode(op: u8) -> bool {
+    // sei, clc, sec, stz, jmp, jml, lda, ldx, ldy, rep, sep, jsr, jsl
+    op == 0x78 || op == 0x18 || op == 0x38 || op == 0x9c || op == 0x4c || op == 0x5c || op == 0xa9 || op == 0xa2 || op == 0xa0 || op == 0xc2 || op == 0xe2 || op == 0x20 || op == 0x22
+}
+
+priv fn unlikely_reset_opcode(op: u8) -> bool {
+    op == 0x00 || op == 0x02 || op == 0xdb || op == 0x42 || op == 0xff
+}
+
+/// Score a candidate internal header at `off`. Higher is better.
+pub fn score_header(rom: [u8], off: u64, mapper: u8) -> i32 {
+    if off + 32 > rom.len() { return -1000 }
+    let map_mode = read_u8(rom, off + 0x15)
+    let cart_type = read_u8(rom, off + 0x16)
+    let rom_code = read_u8(rom, off + 0x17)
+    let ram_code = read_u8(rom, off + 0x18)
+    let complement = read_u16(rom, off + 0x1c)
+    let checksum = read_u16(rom, off + 0x1e)
+    let reset = read_u16(rom, off + 0x3c)
+    let score: i32 = 0
+    score += title_score(rom, off)
+    if wrap_add_u16(checksum, complement) == 0xffff { score += 8 }
+    if checksum != 0 || complement != 0 { score += 1 }
+    if header_map_matches(mapper, map_mode) { score += 8 } else { score -= 4 }
+    if rom_code >= 7 && rom_code <= 13 { score += 2 }
+    if ram_code <= 7 { score += 1 }
+    if reset >= 0x8000 { score += 4 } else { score -= 8 }
+    if mapper == MAP_LOROM {
+        let op_off = 0x8000 | (reset & 0x7fff).to_u64()
+        // LoROM reset lives in the first 32 KiB bank at $00:FFC0 mapping.
+        let mapped = (reset & 0x7fff).to_u64()
+        let op = read_u8(rom, mapped)
+        if plausible_reset_opcode(op) { score += 4 }
+        if unlikely_reset_opcode(op) { score -= 4 }
+        let _ = op_off
+    } else {
+        let op = read_u8(rom, reset.to_u64())
+        if plausible_reset_opcode(op) { score += 4 }
+        if unlikely_reset_opcode(op) { score -= 4 }
+    }
+    let _ = cart_type
+    score
+}
+
+priv fn coprocessor_cart(map_mode: u8, cart_type: u8) -> bool {
+    let mode = map_mode & 0x0f
+    if mode == 2 || mode == 3 || mode == 0x0a { return true }
+    let lo = cart_type & 0x0f
+    lo >= 3
+}
+
+priv fn sram_bytes(code: u8) -> u64 {
+    if code == 0 { return 0 }
+    if code > 16 { return 0 }
+    let one: u64 = 1024
+    one << code
+}
+
+@overflow(wrap)
+priv fn compute_checksum(rom: [u8]) -> u16 {
+    if rom.len() == 0 { return 0 }
+    let window = if is_pow2(rom.len()) { rom.len() } else { largest_pow2_le(rom.len()) << 1 }
+    let sum: u16 = 0
+    let i: u64 = 0
+    while i < window {
+        let off = rom_mirror(i, rom.len())
+        // Checksum and complement bytes are treated as 0 and 0xFF during the sum
+        // only when rewriting a header; verification sums the stored bytes.
+        sum = wrap_add_u16(sum, read_u8(rom, off).to_u16())
+        i += 1
+    }
+    sum
+}
+
+priv fn mapper_header_off(mapper: u8) -> u64 {
+    match mapper {
+        MAP_LOROM => 0x7fc0,
+        MAP_HIROM => 0xffc0,
+        MAP_EXHIROM => 0x40ffc0,
+        _ => 0,
+    }
+}
+
+priv fn pick_mapper(rom: [u8]) -> (u8, i32, u64) {
+    let best_mapper = MAP_UNKNOWN
+    let best_score: i32 = -10000
+    let best_off: u64 = 0
+    let candidates: [u8] = [MAP_LOROM, MAP_HIROM, MAP_EXHIROM]
+    // Blood slices of constants are not available as a typed array literal of u8
+    // in every position, so score the three layouts directly.
+    let s_lo = score_header(rom, 0x7fc0, MAP_LOROM)
+    let s_hi = score_header(rom, 0xffc0, MAP_HIROM)
+    let s_ex = score_header(rom, 0x40ffc0, MAP_EXHIROM)
+    if s_lo >= best_score {
+        best_score = s_lo
+        best_mapper = MAP_LOROM
+        best_off = 0x7fc0
+    }
+    if s_hi > best_score {
+        best_score = s_hi
+        best_mapper = MAP_HIROM
+        best_off = 0xffc0
+    }
+    if s_ex > best_score {
+        best_score = s_ex
+        best_mapper = MAP_EXHIROM
+        best_off = 0x40ffc0
+    }
+    let _ = candidates
+    (best_mapper, best_score, best_off)
+}
+
+/// Parse a ROM image. `raw` may include a 512-byte copier header.
+pub fn Cart.parse(raw: [u8]) -> Cart {
+    let cart = Cart.empty()
+    cart.raw_len = raw.len()
+    if raw.len() == 0 {
+        return cart
+    }
+    let skip: u64 = 0
+    if (raw.len() % 1024) == 512 {
+        skip = 512
+        cart.header_stripped = true
+    }
+    if skip >= raw.len() {
+        return cart
+    }
+    cart.rom_len = raw.len() - skip
+    cart.rom = Vec.with_capacity<u8>(cart.rom_len)
+    let i = skip
+    while i < raw.len() {
+        cart.rom.push(raw[i])
+        i += 1
+    }
+    let view = cart.rom.view_of()
+    let picked = pick_mapper(view)
+    cart.mapper = picked.0
+    cart.header_score = picked.1
+    let off = picked.2
+    if cart.header_score < 8 || off + 32 > cart.rom_len {
+        cart.mapper = MAP_UNKNOWN
+        cart.loaded = true
+        cart.supported = false
+        return cart
+    }
+    let t: u64 = 0
+    cart.title = []
+    while t < 21 {
+        cart.title.push(read_u8(view, off + t))
+        t += 1
+    }
+    cart.map_mode = read_u8(view, off + 0x15)
+    cart.cart_type = read_u8(view, off + 0x16)
+    cart.rom_size_code = read_u8(view, off + 0x17)
+    cart.sram_size_code = read_u8(view, off + 0x18)
+    cart.country = read_u8(view, off + 0x19)
+    cart.complement = read_u16(view, off + 0x1c)
+    cart.checksum = read_u16(view, off + 0x1e)
+    cart.reset_vector = read_u16(view, off + 0x3c)
+    cart.checksum_ok = wrap_add_u16(cart.checksum, cart.complement) == 0xffff
+    let computed = compute_checksum(view)
+    if computed == cart.checksum { cart.checksum_ok = true }
+    cart.coprocessor = coprocessor_cart(cart.map_mode, cart.cart_type)
+    let sram_len = sram_bytes(cart.sram_size_code)
+    if sram_len > 0 {
+        cart.sram = Vec.filled<u8>(sram_len, 0)
+    }
+    cart.loaded = true
+    cart.supported = !cart.coprocessor && cart.mapper != MAP_UNKNOWN
+    cart
+}
+
+priv fn lorom_rom_addr(addr: u32) -> Option<u64> {
+    let bank = (addr >> 16) & 0xff
+    let off = addr & 0xffff
+    let b = bank & 0x7f
+    // System banks keep the lower half for WRAM/I/O. Upper half is ROM.
+    if bank <= 0x3f || (bank >= 0x80 && bank <= 0xbf) {
+        if off >= 0x8000 {
+            return .Some(((b.to_u64()) << 15) | ((off & 0x7fff).to_u64()))
+        }
+        return .None
+    }
+    // Banks $40-$7D / $C0-$FF: A15 is ignored, both halves are the same 32 KiB.
+    if (bank >= 0x40 && bank <= 0x7d) || bank >= 0xc0 {
+        return .Some(((b.to_u64()) << 15) | ((off & 0x7fff).to_u64()))
+    }
+    .None
+}
+
+priv fn hirom_rom_addr(addr: u32) -> Option<u64> {
+    let bank = (addr >> 16) & 0xff
+    let off = addr & 0xffff
+    if bank <= 0x3f || (bank >= 0x80 && bank <= 0xbf) {
+        if off >= 0x8000 {
+            return .Some((((bank & 0x3f).to_u64()) << 16) | off.to_u64())
+        }
+        return .None
+    }
+    if (bank >= 0x40 && bank <= 0x7d) || bank >= 0xc0 {
+        return .Some((((bank & 0x3f).to_u64()) << 16) | off.to_u64())
+    }
+    .None
+}
+
+priv fn exhirom_rom_addr(addr: u32) -> Option<u64> {
+    let bank = (addr >> 16) & 0xff
+    let off = addr & 0xffff
+    // A23 inverted onto ROM A22: banks $80-$FF are the first 4 MiB, $00-$7D the second.
+    let second = if bank < 0x80 { 0x400000u64 } else { 0u64 }
+    if (bank <= 0x3f) || (bank >= 0x80 && bank <= 0xbf) {
+        if off >= 0x8000 {
+            return .Some(second | (((bank & 0x3f).to_u64()) << 16) | off.to_u64())
+        }
+        return .None
+    }
+    if (bank >= 0x40 && bank <= 0x7d) || bank >= 0xc0 {
+        return .Some(second | (((bank & 0x3f).to_u64()) << 16) | off.to_u64())
+    }
+    .None
+}
+
+priv fn lorom_sram_addr(addr: u32, sram_len: u64) -> Option<u64> {
+    if sram_len == 0 { return .None }
+    let bank = (addr >> 16) & 0xff
+    let off = addr & 0xffff
+    let in_bank = (bank >= 0x70 && bank <= 0x7d) || (bank >= 0xf0 && bank <= 0xff)
+    if !in_bank { return .None }
+    if off > 0x7fff { return .None }
+    let slot = if bank >= 0xf0 { bank - 0xf0 } else { bank - 0x70 }
+    let linear = (slot.to_u64() << 15) | off.to_u64()
+    .Some(linear % sram_len)
+}
+
+priv fn hirom_sram_addr(addr: u32, sram_len: u64) -> Option<u64> {
+    if sram_len == 0 { return .None }
+    let bank = (addr >> 16) & 0xff
+    let off = addr & 0xffff
+    if off < 0x6000 || off > 0x7fff { return .None }
+    let in_bank = (bank >= 0x20 && bank <= 0x3f) || (bank >= 0xa0 && bank <= 0xbf)
+    if !in_bank { return .None }
+    let slot = if bank >= 0xa0 { bank - 0xa0 } else { bank - 0x20 }
+    let linear = (slot.to_u64() << 13) | ((off - 0x6000).to_u64())
+    .Some(linear % sram_len)
+}
+
+/// Read a cartridge address. Returns `.None` when this mapper does not claim the address.
+pub fn Cart.read(c: Cart, addr: u32) -> Option<u8> {
+    if !c.loaded || c.rom_len == 0 { return .None }
+    let sram_hit = match c.mapper {
+        MAP_LOROM => lorom_sram_addr(addr, c.sram.len()),
+        MAP_HIROM => hirom_sram_addr(addr, c.sram.len()),
+        MAP_EXHIROM => hirom_sram_addr(addr, c.sram.len()),
+        _ => Option<u64>.None,
+    }
+    if sram_hit is .Some(off) {
+        if off < c.sram.len() { return .Some(c.sram[off]) }
+    }
+    let rom_hit = match c.mapper {
+        MAP_LOROM => lorom_rom_addr(addr),
+        MAP_HIROM => hirom_rom_addr(addr),
+        MAP_EXHIROM => exhirom_rom_addr(addr),
+        _ => Option<u64>.None,
+    }
+    if rom_hit is .Some(linear) {
+        let off = rom_mirror(linear, c.rom_len)
+        return .Some(read_u8(c.rom.view_of(), off))
+    }
+    .None
+}
+
+pub fn Cart.write(mut c: Cart, addr: u32, val: u8) -> bool {
+    if !c.loaded { return false }
+    let sram_hit = match c.mapper {
+        MAP_LOROM => lorom_sram_addr(addr, c.sram.len()),
+        MAP_HIROM => hirom_sram_addr(addr, c.sram.len()),
+        MAP_EXHIROM => hirom_sram_addr(addr, c.sram.len()),
+        _ => Option<u64>.None,
+    }
+    if sram_hit is .Some(off) {
+        if off < c.sram.len() {
+            c.sram[off] = val
+            return true
+        }
+    }
+    false
+}
+
+pub fn Cart.load_sram(mut c: Cart, data: [u8]) {
+    let n = if data.len() < c.sram.len() { data.len() } else { c.sram.len() }
+    let i: u64 = 0
+    while i < n {
+        c.sram[i] = data[i]
+        i += 1
+    }
+}
+
+pub fn mapper_name(mapper: u8) -> str {
+    match mapper {
+        MAP_LOROM => "LoROM",
+        MAP_HIROM => "HiROM",
+        MAP_EXHIROM => "ExHiROM",
+        _ => "unknown",
+    }
+}

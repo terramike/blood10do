@@ -1,0 +1,1408 @@
+/// Clean-room WDC 65C816 interpreter.
+/// Sources: W65C816S datasheet, Bruce Clark 65C816 opcode notes, SNESdev 65C816 page.
+/// The bus is injected so a flat 16 MiB RAM and the SNES map share this core.
+namespace blood10do
+
+pub const FLAG_C: u8 = 0x01
+pub const FLAG_Z: u8 = 0x02
+pub const FLAG_I: u8 = 0x04
+pub const FLAG_D: u8 = 0x08
+pub const FLAG_X: u8 = 0x10
+pub const FLAG_M: u8 = 0x20
+pub const FLAG_V: u8 = 0x40
+pub const FLAG_N: u8 = 0x80
+pub const FLAG_B: u8 = 0x10
+
+pub const PIN_D: u8 = 0x01
+pub const PIN_P: u8 = 0x02
+pub const PIN_V: u8 = 0x04
+pub const PIN_R: u8 = 0x08
+pub const PIN_E: u8 = 0x10
+pub const PIN_M: u8 = 0x20
+pub const PIN_X: u8 = 0x40
+pub const PIN_L: u8 = 0x80
+
+pub struct Cpu {
+    pub a: u16
+    pub x: u16
+    pub y: u16
+    pub s: u16
+    pub d: u16
+    pub pc: u16
+    pub dbr: u8
+    pub pbr: u8
+    pub p: u8
+    pub e: bool
+    pub waiting: bool
+    pub stopped: bool
+    pub cycles: u64
+    pub trace: bool
+    pub cyc_addr: Vec<u32>
+    pub cyc_val: Vec<u8>
+    pub cyc_has: Vec<u8>
+    pub cyc_pins: Vec<u8>
+    pub nmi_pending: bool
+    pub irq_pending: bool
+    pub abort_pending: bool
+}
+
+pub fn Cpu.new() -> Cpu {
+    Cpu {
+        a: 0,
+        x: 0,
+        y: 0,
+        s: 0x01ff,
+        d: 0,
+        pc: 0,
+        dbr: 0,
+        pbr: 0,
+        p: FLAG_M | FLAG_X | FLAG_I,
+        e: true,
+        waiting: false,
+        stopped: false,
+        cycles: 0,
+        trace: false,
+        cyc_addr: [],
+        cyc_val: [],
+        cyc_has: [],
+        cyc_pins: [],
+        nmi_pending: false,
+        irq_pending: false,
+        abort_pending: false,
+    }
+}
+
+@overflow(wrap)
+priv fn add_u16(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn sub_u16(a: u16, b: u16) -> u16 { a - b }
+
+@overflow(wrap)
+priv fn add_u8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+priv fn add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn shl_u16_1(a: u16) -> u16 { a << 1 }
+
+@overflow(wrap)
+priv fn shr_u16_1(a: u16) -> u16 { a >> 1 }
+
+priv fn Cpu.flag_m(c: Cpu) -> bool { c.e || (c.p & FLAG_M) != 0 }
+priv fn Cpu.flag_x(c: Cpu) -> bool { c.e || (c.p & FLAG_X) != 0 }
+priv fn Cpu.flag_c(c: Cpu) -> bool { (c.p & FLAG_C) != 0 }
+priv fn Cpu.flag_z(c: Cpu) -> bool { (c.p & FLAG_Z) != 0 }
+priv fn Cpu.flag_n(c: Cpu) -> bool { (c.p & FLAG_N) != 0 }
+priv fn Cpu.flag_v(c: Cpu) -> bool { (c.p & FLAG_V) != 0 }
+priv fn Cpu.flag_d(c: Cpu) -> bool { (c.p & FLAG_D) != 0 }
+priv fn Cpu.flag_i(c: Cpu) -> bool { (c.p & FLAG_I) != 0 }
+
+priv fn Cpu.set_flag(mut c: Cpu, mask: u8, on: bool) {
+    if on { c.p = c.p | mask } else { c.p = c.p & (mask ^ 0xff) }
+}
+
+priv fn Cpu.fix_width(mut c: Cpu) {
+    if c.e {
+        c.p = c.p | FLAG_M | FLAG_X
+        c.s = 0x0100 | (c.s & 0xff)
+    }
+    if c.flag_x() {
+        c.x = c.x & 0xff
+        c.y = c.y & 0xff
+    }
+}
+
+priv fn Cpu.pins(c: Cpu, d: bool, p: bool, v: bool, r: bool, mlb: bool) -> u8 {
+    let bits: u8 = 0
+    if d { bits = bits | PIN_D }
+    if p { bits = bits | PIN_P }
+    if v { bits = bits | PIN_V }
+    if r { bits = bits | PIN_R }
+    if c.e { bits = bits | PIN_E }
+    if c.flag_m() { bits = bits | PIN_M }
+    if c.flag_x() { bits = bits | PIN_X }
+    if mlb { bits = bits | PIN_L }
+    bits
+}
+
+priv fn Cpu.record(mut c: Cpu, addr: u32, val: u8, has: bool, pins: u8) {
+    c.cycles += 1
+    if c.trace {
+        c.cyc_addr.push(addr)
+        c.cyc_val.push(val)
+        c.cyc_has.push(if has { 1 } else { 0 })
+        c.cyc_pins.push(pins)
+    }
+}
+
+pub fn Cpu.clear_trace(mut c: Cpu) {
+    c.cyc_addr = []
+    c.cyc_val = []
+    c.cyc_has = []
+    c.cyc_pins = []
+}
+
+priv fn Cpu.read(mut c: Cpu, mut b: Bus, addr: u32, d: bool, p: bool, v: bool, mlb: bool) -> u8 {
+    let val = b.read(addr)
+    let pins = c.pins(d, p, v, true, mlb)
+    c.record(addr & 0xffffff, val, true, pins)
+    val
+}
+
+priv fn Cpu.write(mut c: Cpu, mut b: Bus, addr: u32, val: u8, mlb: bool) {
+    b.write(addr, val)
+    let pins = c.pins(true, false, false, false, mlb)
+    c.record(addr & 0xffffff, val, true, pins)
+}
+
+priv fn Cpu.idle(mut c: Cpu, mut b: Bus, addr: u32) {
+    let _ = b.peek(addr)
+    let pins = c.pins(false, false, false, true, false)
+    c.record(addr & 0xffffff, 0, false, pins)
+}
+
+priv fn Cpu.stack_addr(c: Cpu, wrap_page: bool) -> u32 {
+    if c.e && wrap_page { 0x0100 | (c.s & 0xff).to_u32() } else { c.s.to_u32() }
+}
+
+priv fn Cpu.idle_null(mut c: Cpu) {
+    let pins: u8 = 0
+    c.record(0xffffffff, 0, false, pins)
+}
+
+priv fn Cpu.fetch8(mut c: Cpu, mut b: Bus) -> u8 {
+    let addr = (c.pbr.to_u32() << 16) | c.pc.to_u32()
+    // Opcode fetches assert VDA and VPA. Operand fetches assert VPA only.
+    let opcode = c.cycles == 0 || true
+    let v = c.read(mut b, addr, false, true, false, false)
+    let _ = opcode
+    c.pc = add_u16(c.pc, 1)
+    v
+}
+
+priv fn Cpu.last_fetch_addr(c: Cpu) -> u32 {
+    let pc = if c.pc == 0 { 0xffffu16 } else { c.pc - 1 }
+    (c.pbr.to_u32() << 16) | pc.to_u32()
+}
+
+priv fn Cpu.fetch_op(mut c: Cpu, mut b: Bus) -> u8 {
+    let addr = (c.pbr.to_u32() << 16) | c.pc.to_u32()
+    let v = c.read(mut b, addr, true, true, false, false)
+    c.pc = add_u16(c.pc, 1)
+    v
+}
+
+priv fn Cpu.fetch16(mut c: Cpu, mut b: Bus) -> u16 {
+    let lo = c.fetch8(mut b).to_u16()
+    let hi = c.fetch8(mut b).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn Cpu.fetch24(mut c: Cpu, mut b: Bus) -> u32 {
+    let lo = c.fetch8(mut b).to_u32()
+    let mid = c.fetch8(mut b).to_u32()
+    let hi = c.fetch8(mut b).to_u32()
+    lo | (mid << 8) | (hi << 16)
+}
+
+priv fn Cpu.pull8(mut c: Cpu, mut b: Bus, wrap_page: bool) -> u8 {
+    if c.e && wrap_page {
+        c.s = 0x0100 | (add_u16(c.s, 1) & 0xff)
+    } else {
+        c.s = add_u16(c.s, 1)
+    }
+    c.read(mut b, c.stack_addr(wrap_page), true, false, false, false)
+}
+
+priv fn Cpu.push8(mut c: Cpu, mut b: Bus, val: u8, wrap_page: bool) {
+    c.write(mut b, c.stack_addr(wrap_page), val, false)
+    if c.e && wrap_page {
+        c.s = 0x0100 | (sub_u16(c.s, 1) & 0xff)
+    } else {
+        c.s = sub_u16(c.s, 1)
+    }
+}
+
+priv fn Cpu.direct_addr(c: Cpu, off: u8) -> u16 {
+    add_u16(c.d, off.to_u16())
+}
+
+@overflow(wrap)
+priv fn Cpu.direct_ptr_addr(c: Cpu, off: u8, idx: u16) -> u16 {
+    if c.e && (c.d & 0xff) == 0 {
+        (c.d & 0xff00) | ((add_u16(c.d, off.to_u16()) + idx) & 0xff)
+    } else {
+        add_u16(add_u16(c.d, off.to_u16()), idx)
+    }
+}
+
+priv fn Cpu.read_direct_ptr16(mut c: Cpu, mut b: Bus, ptr: u16) -> u16 {
+    let lo_addr = ptr
+    let hi_addr = if c.e && (c.d & 0xff) == 0 {
+        (ptr & 0xff00) | (add_u16(ptr, 1) & 0xff)
+    } else {
+        add_u16(ptr, 1)
+    }
+    if (c.d & 0xff) != 0 { c.idle(mut b, c.last_fetch_addr()) }
+    let lo = c.read(mut b, lo_addr.to_u32(), true, false, false, false).to_u16()
+    let hi = c.read(mut b, hi_addr.to_u32(), true, false, false, false).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn Cpu.read_direct_ptr24(mut c: Cpu, mut b: Bus, ptr: u16) -> u32 {
+    if (c.d & 0xff) != 0 { c.idle(mut b, c.last_fetch_addr()) }
+    let lo = c.read(mut b, ptr.to_u32(), true, false, false, false).to_u32()
+    let mid = c.read(mut b, add_u16(ptr, 1).to_u32(), true, false, false, false).to_u32()
+    let hi = c.read(mut b, add_u16(ptr, 2).to_u32(), true, false, false, false).to_u32()
+    lo | (mid << 8) | (hi << 16)
+}
+
+priv fn Cpu.nz8(mut c: Cpu, v: u8) {
+    c.set_flag(FLAG_Z, v == 0)
+    c.set_flag(FLAG_N, (v & 0x80) != 0)
+}
+
+priv fn Cpu.nz16(mut c: Cpu, v: u16) {
+    c.set_flag(FLAG_Z, v == 0)
+    c.set_flag(FLAG_N, (v & 0x8000) != 0)
+}
+
+priv fn Cpu.lda_set(mut c: Cpu, v: u16) {
+    if c.flag_m() {
+        c.a = (c.a & 0xff00) | (v & 0xff)
+        c.nz8((c.a & 0xff).to_u8())
+    } else {
+        c.a = v
+        c.nz16(c.a)
+    }
+}
+
+priv fn Cpu.ldx_set(mut c: Cpu, v: u16) {
+    if c.flag_x() {
+        c.x = v & 0xff
+        c.nz8(c.x.to_u8())
+    } else {
+        c.x = v
+        c.nz16(c.x)
+    }
+}
+
+priv fn Cpu.ldy_set(mut c: Cpu, v: u16) {
+    if c.flag_x() {
+        c.y = v & 0xff
+        c.nz8(c.y.to_u8())
+    } else {
+        c.y = v
+        c.nz16(c.y)
+    }
+}
+
+@overflow(wrap)
+priv fn adc_bin8(a: u8, b: u8, c_in: u8) -> (u8, bool, bool) {
+    let sum = a.to_u16() + b.to_u16() + c_in.to_u16()
+    let r = sum.to_u8()
+    let carry = sum > 0xff
+    let ov = ((a ^ r) & (b ^ r) & 0x80) != 0
+    (r, carry, ov)
+}
+
+@overflow(wrap)
+priv fn adc_bin16(a: u16, b: u16, c_in: u16) -> (u16, bool, bool) {
+    let sum = a.to_u32() + b.to_u32() + c_in.to_u32()
+    let r = sum.to_u16()
+    let carry = sum > 0xffff
+    let ov = ((a ^ r) & (b ^ r) & 0x8000) != 0
+    (r, carry, ov)
+}
+
+@overflow(wrap)
+priv fn adc_bcd8(a: u8, b: u8, c_in: u8) -> (u8, bool, bool) {
+    // Bruce Clark decimal-mode ADC, sequences 1 and 2. Public domain formulas.
+    let al0 = (a & 0x0f).to_u16() + (b & 0x0f).to_u16() + c_in.to_u16()
+    let al = if al0 >= 0x0a { ((al0 + 6) & 0x0f) + 0x10 } else { al0 }
+    let mid = (a & 0xf0).to_u16() + (b & 0xf0).to_u16() + al
+    let signed = mid.to_i16()
+    // mid is unsigned; signed overflow uses the same bits interpreted as i8 after the add width.
+    let signed_sum = (a & 0xf0).to_i16() + (b & 0xf0).to_i16() + al.to_i16()
+    // High bytes are stored in the low 8 bits of the masked values, so convert 0x80..0xF0 to negative.
+    let ah = if (a & 0x80) != 0 { (a & 0xf0).to_i16() - 256 } else { (a & 0xf0).to_i16() }
+    let bh = if (b & 0x80) != 0 { (b & 0xf0).to_i16() - 256 } else { (b & 0xf0).to_i16() }
+    let vsum = ah + bh + al.to_i16()
+    let ov = vsum < -128 || vsum > 127
+    let adj = if mid >= 0xa0 { mid + 0x60 } else { mid }
+    let r = adj.to_u8()
+    let carry = adj >= 0x100
+    let _ = signed
+    let _ = signed_sum
+    (r, carry, ov)
+}
+
+priv fn adc_bcd16(a: u16, b: u16, c_in: u16) -> (u16, bool, bool) {
+    let lo = adc_bcd8(a.to_u8(), b.to_u8(), c_in.to_u8())
+    let hi = adc_bcd8((a >> 8).to_u8(), (b >> 8).to_u8(), if lo.1 { 1 } else { 0 })
+    let r = lo.0.to_u16() | (hi.0.to_u16() << 8)
+    (r, hi.1, hi.2)
+}
+
+@overflow(wrap)
+priv fn sbc_bcd_nibbles(a: u16, b: u16, c_in: u16, nibbles: u8) -> (u16, bool) {
+    let borrow = if c_in == 0 { 1u16 } else { 0u16 }
+    let result: u16 = 0
+    let i: u8 = 0
+    while i < nibbles {
+        let shift = (i * 4).to_u16()
+        let diff = ((a >> shift) & 0x0f).to_i16() - ((b >> shift) & 0x0f).to_i16() - borrow.to_i16()
+        let adj = if diff < 0 { diff - 6 } else { diff }
+        borrow = if diff < 0 { 1 } else { 0 }
+        result = result | (((adj & 0x0f).to_u16()) << shift)
+        i += 1
+    }
+    (result, borrow == 0)
+}
+
+priv fn sbc_bcd8(a: u8, b: u8, c_in: u8) -> (u8, bool, bool) {
+    let bin = adc_bin8(a, b ^ 0xff, c_in)
+    let out = sbc_bcd_nibbles(a.to_u16(), b.to_u16(), c_in.to_u16(), 2)
+    (out.0.to_u8(), out.1, bin.2)
+}
+
+priv fn sbc_bcd16(a: u16, b: u16, c_in: u16) -> (u16, bool, bool) {
+    let bin = adc_bin16(a, b ^ 0xffff, c_in)
+    let out = sbc_bcd_nibbles(a, b, c_in, 4)
+    (out.0, out.1, bin.2)
+}
+
+priv fn Cpu.adc(mut c: Cpu, val: u16) {
+    let cin = if c.flag_c() { 1u16 } else { 0u16 }
+    if c.flag_m() {
+        let a = c.a.to_u8()
+        let b = val.to_u8()
+        let out = if c.flag_d() { adc_bcd8(a, b, cin.to_u8()) } else { adc_bin8(a, b, cin.to_u8()) }
+        c.a = (c.a & 0xff00) | out.0.to_u16()
+        c.set_flag(FLAG_C, out.1)
+        c.set_flag(FLAG_V, out.2)
+        c.nz8(out.0)
+    } else {
+        let out = if c.flag_d() { adc_bcd16(c.a, val, cin) } else { adc_bin16(c.a, val, cin) }
+        c.a = out.0
+        c.set_flag(FLAG_C, out.1)
+        c.set_flag(FLAG_V, out.2)
+        c.nz16(out.0)
+    }
+}
+
+priv fn Cpu.sbc(mut c: Cpu, val: u16) {
+    let cin = if c.flag_c() { 1u16 } else { 0u16 }
+    if c.flag_m() {
+        let a = c.a.to_u8()
+        let b = val.to_u8()
+        let out = if c.flag_d() { sbc_bcd8(a, b, cin.to_u8()) } else { adc_bin8(a, b ^ 0xff, cin.to_u8()) }
+        c.a = (c.a & 0xff00) | out.0.to_u16()
+        c.set_flag(FLAG_C, out.1)
+        c.set_flag(FLAG_V, out.2)
+        c.nz8(out.0)
+    } else {
+        let out = if c.flag_d() { sbc_bcd16(c.a, val, cin) } else { adc_bin16(c.a, val ^ 0xffff, cin) }
+        c.a = out.0
+        c.set_flag(FLAG_C, out.1)
+        c.set_flag(FLAG_V, out.2)
+        c.nz16(out.0)
+    }
+}
+
+@overflow(wrap)
+priv fn Cpu.cmp_val(mut c: Cpu, reg: u16, val: u16, wide: bool) {
+    if wide {
+        let r = sub_u16(reg, val)
+        c.set_flag(FLAG_C, reg >= val)
+        c.nz16(r)
+    } else {
+        let a = reg.to_u8()
+        let b = val.to_u8()
+        let r = add_u8(a, b ^ 0xff) + 1
+        c.set_flag(FLAG_C, a >= b)
+        c.nz8(r)
+    }
+}
+
+priv fn Cpu.read_m(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
+    let lo = c.read(mut b, addr, true, false, false, false).to_u16()
+    if c.flag_m() { return lo }
+    let hi = c.read(mut b, add_u32(addr, 1), true, false, false, false).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn Cpu.write_m(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
+    if c.flag_m() {
+        c.write(mut b, addr, val.to_u8(), false)
+    } else {
+        // 65816 writes high byte first for 16-bit stores.
+        c.write(mut b, add_u32(addr, 1), (val >> 8).to_u8(), false)
+        c.write(mut b, addr, val.to_u8(), false)
+    }
+}
+
+priv fn Cpu.read_x(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
+    let lo = c.read(mut b, addr, true, false, false, false).to_u16()
+    if c.flag_x() { return lo }
+    let hi = c.read(mut b, add_u32(addr, 1), true, false, false, false).to_u16()
+    lo | (hi << 8)
+}
+
+@overflow(wrap)
+priv fn dp_next(addr: u32) -> u32 { (addr + 1) & 0xffff }
+
+priv fn Cpu.read_dp(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
+    let lo = c.read(mut b, addr & 0xffff, true, false, false, false).to_u16()
+    if c.flag_m() { return lo }
+    let hi = c.read(mut b, dp_next(addr), true, false, false, false).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn Cpu.write_dp(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
+    if c.flag_m() {
+        c.write(mut b, addr & 0xffff, val.to_u8(), false)
+    } else {
+        c.write(mut b, dp_next(addr), (val >> 8).to_u8(), false)
+        c.write(mut b, addr & 0xffff, val.to_u8(), false)
+    }
+}
+
+priv fn Cpu.read_x_dp(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
+    let lo = c.read(mut b, addr & 0xffff, true, false, false, false).to_u16()
+    if c.flag_x() { return lo }
+    let hi = c.read(mut b, dp_next(addr), true, false, false, false).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn Cpu.write_x_dp(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
+    if c.flag_x() {
+        c.write(mut b, addr & 0xffff, val.to_u8(), false)
+    } else {
+        c.write(mut b, dp_next(addr), (val >> 8).to_u8(), false)
+        c.write(mut b, addr & 0xffff, val.to_u8(), false)
+    }
+}
+
+priv fn Cpu.write_x(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
+    if c.flag_x() {
+        c.write(mut b, addr, val.to_u8(), false)
+    } else {
+        c.write(mut b, add_u32(addr, 1), (val >> 8).to_u8(), false)
+        c.write(mut b, addr, val.to_u8(), false)
+    }
+}
+
+priv fn Cpu.imm_m(mut c: Cpu, mut b: Bus) -> u16 {
+    let lo = c.fetch8(mut b).to_u16()
+    if c.flag_m() { lo } else { lo | (c.fetch8(mut b).to_u16() << 8) }
+}
+
+priv fn Cpu.imm_x(mut c: Cpu, mut b: Bus) -> u16 {
+    let lo = c.fetch8(mut b).to_u16()
+    if c.flag_x() { lo } else { lo | (c.fetch8(mut b).to_u16() << 8) }
+}
+
+priv fn Cpu.addr_dir(mut c: Cpu, mut b: Bus) -> u32 {
+    let off = c.fetch8(mut b)
+    if (c.d & 0xff) != 0 { c.idle(mut b, c.last_fetch_addr()) }
+    c.direct_addr(off).to_u32()
+}
+
+priv fn Cpu.addr_dir_idx(mut c: Cpu, mut b: Bus, idx: u16) -> u32 {
+    let off = c.fetch8(mut b)
+    c.idle(mut b, c.last_fetch_addr())
+    if (c.d & 0xff) != 0 { c.idle(mut b, c.last_fetch_addr()) }
+    c.direct_ptr_addr(off, idx).to_u32()
+}
+
+priv fn Cpu.addr_abs(mut c: Cpu, mut b: Bus) -> u32 {
+    let aa = c.fetch16(mut b)
+    (c.dbr.to_u32() << 16) | aa.to_u32()
+}
+
+priv fn Cpu.addr_abs_idx(mut c: Cpu, mut b: Bus, idx: u16, write: bool) -> u32 {
+    let aa = c.fetch16(mut b)
+    let base = (c.dbr.to_u32() << 16) | aa.to_u32()
+    let addr = add_u32(base, idx.to_u32())
+    let crossed = ((aa & 0xff00) != ((add_u16(aa, idx) ) & 0xff00))
+    if write || !c.flag_x() || crossed {
+        c.idle(mut b, base)
+    }
+    addr
+}
+
+priv fn Cpu.addr_long(mut c: Cpu, mut b: Bus) -> u32 {
+    c.fetch24(mut b)
+}
+
+priv fn Cpu.addr_long_x(mut c: Cpu, mut b: Bus) -> u32 {
+    add_u32(c.fetch24(mut b), c.x.to_u32()) & 0xffffff
+}
+
+priv fn Cpu.addr_dir_ind(mut c: Cpu, mut b: Bus) -> u32 {
+    let off = c.fetch8(mut b)
+    let ptr = c.direct_addr(off)
+    let aa = c.read_direct_ptr16(mut b, ptr)
+    (c.dbr.to_u32() << 16) | aa.to_u32()
+}
+
+priv fn Cpu.addr_dir_ind_y(mut c: Cpu, mut b: Bus, write: bool) -> u32 {
+    let off = c.fetch8(mut b)
+    let ptr = if c.e && (c.d & 0xff) == 0 { (c.d & 0xff00) | off.to_u16() } else { c.direct_addr(off) }
+    let aa = c.read_direct_ptr16(mut b, ptr)
+    let base = (c.dbr.to_u32() << 16) | aa.to_u32()
+    let addr = add_u32(base, c.y.to_u32())
+    let crossed = (aa & 0xff00) != (add_u16(aa, c.y) & 0xff00)
+    if write || !c.flag_x() || crossed { c.idle(mut b, base) }
+    addr
+}
+
+priv fn Cpu.addr_dir_ind_x(mut c: Cpu, mut b: Bus) -> u32 {
+    let off = c.fetch8(mut b)
+    c.idle(mut b, c.last_fetch_addr())
+    let ptr = c.direct_ptr_addr(off, c.x)
+    let aa = c.read_direct_ptr16(mut b, ptr)
+    (c.dbr.to_u32() << 16) | aa.to_u32()
+}
+
+priv fn Cpu.addr_dir_long(mut c: Cpu, mut b: Bus) -> u32 {
+    let off = c.fetch8(mut b)
+    let ptr = c.direct_addr(off)
+    c.read_direct_ptr24(mut b, ptr)
+}
+
+priv fn Cpu.addr_dir_long_y(mut c: Cpu, mut b: Bus) -> u32 {
+    add_u32(c.addr_dir_long(mut b), c.y.to_u32()) & 0xffffff
+}
+
+priv fn Cpu.addr_sr(mut c: Cpu, mut b: Bus) -> u32 {
+    let off = c.fetch8(mut b)
+    c.idle(mut b, c.last_fetch_addr())
+    add_u16(c.s, off.to_u16()).to_u32()
+}
+
+priv fn Cpu.addr_sr_y(mut c: Cpu, mut b: Bus) -> u32 {
+    let off = c.fetch8(mut b)
+    c.idle(mut b, c.last_fetch_addr())
+    let ptr = add_u16(c.s, off.to_u16())
+    let lo = c.read(mut b, ptr.to_u32(), true, false, false, false).to_u16()
+    let hi = c.read(mut b, add_u16(ptr, 1).to_u32(), true, false, false, false).to_u16()
+    let aa = lo | (hi << 8)
+    c.idle(mut b, aa.to_u32())
+    add_u32((c.dbr.to_u32() << 16) | aa.to_u32(), c.y.to_u32())
+}
+
+priv fn Cpu.branch(mut c: Cpu, mut b: Bus, take: bool) {
+    let off = c.fetch8(mut b)
+    if !take { return }
+    let rel = if off < 0x80 { off.to_u16() } else { off.to_u16() | 0xff00 }
+    let dest = add_u16(c.pc, rel)
+    c.idle(mut b, c.last_fetch_addr())
+    if c.e && ((c.pc & 0xff00) != (dest & 0xff00)) {
+        c.idle(mut b, c.last_fetch_addr())
+    }
+    c.pc = dest
+}
+
+priv fn Cpu.interrupt(mut c: Cpu, mut b: Bus, vector_n: u16, vector_e: u16, brk: bool) {
+    if brk {
+        let _ = c.fetch8(mut b)
+    } else {
+        c.idle(mut b, c.last_fetch_addr())
+    }
+    if !c.e {
+        c.push8(mut b, c.pbr, false)
+    }
+    c.push8(mut b, (c.pc >> 8).to_u8(), true)
+    c.push8(mut b, c.pc.to_u8(), true)
+    let p = if c.e {
+        if brk { c.p | FLAG_B } else { c.p & (FLAG_B ^ 0xff) }
+    } else {
+        c.p
+    }
+    c.push8(mut b, p, true)
+    c.set_flag(FLAG_I, true)
+    c.set_flag(FLAG_D, false)
+    c.pbr = 0
+    let vec = if c.e { vector_e } else { vector_n }
+    let lo = c.read(mut b, vec.to_u32(), true, false, true, false).to_u16()
+    let hi = c.read(mut b, add_u16(vec, 1).to_u32(), true, false, true, false).to_u16()
+    c.pc = lo | (hi << 8)
+}
+
+pub fn Cpu.reset(mut c: Cpu, mut b: Bus) {
+    c.e = true
+    c.p = FLAG_M | FLAG_X | FLAG_I
+    c.s = 0x01ff
+    c.d = 0
+    c.dbr = 0
+    c.pbr = 0
+    c.x = c.x & 0xff
+    c.y = c.y & 0xff
+    c.waiting = false
+    c.stopped = false
+    c.idle(mut b, 0)
+    c.idle(mut b, 0)
+    let lo = c.read(mut b, 0xfffc, true, false, true, false).to_u16()
+    let hi = c.read(mut b, 0xfffd, true, false, true, false).to_u16()
+    c.pc = lo | (hi << 8)
+}
+
+priv fn Cpu.rmw_m(mut c: Cpu, mut b: Bus, addr: u32, kind: u8) {
+    let v = c.read_m(mut b, addr)
+    c.idle(mut b, addr)
+    let wide = !c.flag_m()
+    let out: u16 = 0
+    if kind == 0 {
+        // ASL
+        if wide {
+            c.set_flag(FLAG_C, (v & 0x8000) != 0)
+            out = shl_u16_1(v)
+            c.nz16(out)
+        } else {
+            c.set_flag(FLAG_C, (v & 0x80) != 0)
+            out = (v << 1) & 0xff
+            c.nz8(out.to_u8())
+        }
+    } else if kind == 1 {
+        // LSR
+        c.set_flag(FLAG_C, (v & 1) != 0)
+        out = if wide { shr_u16_1(v) } else { (v >> 1) & 0xff }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    } else if kind == 2 {
+        // ROL
+        let cin = if c.flag_c() { 1u16 } else { 0u16 }
+        if wide {
+            c.set_flag(FLAG_C, (v & 0x8000) != 0)
+            out = shl_u16_1(v) | cin
+            c.nz16(out)
+        } else {
+            c.set_flag(FLAG_C, (v & 0x80) != 0)
+            out = ((v << 1) | cin) & 0xff
+            c.nz8(out.to_u8())
+        }
+    } else if kind == 3 {
+        // ROR
+        let cin = if c.flag_c() { if wide { 0x8000u16 } else { 0x80u16 } } else { 0u16 }
+        c.set_flag(FLAG_C, (v & 1) != 0)
+        out = if wide { shr_u16_1(v) | cin } else { ((v >> 1) | cin) & 0xff }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    } else if kind == 4 {
+        out = if wide { add_u16(v, 1) } else { add_u8(v.to_u8(), 1).to_u16() }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    } else {
+        out = if wide { sub_u16(v, 1) } else { add_u8(v.to_u8(), 0xff).to_u16() }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    }
+    c.write_m(mut b, addr, out)
+}
+
+priv fn Cpu.rmw_dp(mut c: Cpu, mut b: Bus, addr: u32, kind: u8) {
+    let v = c.read_dp(mut b, addr)
+    c.idle(mut b, addr & 0xffff)
+    let wide = !c.flag_m()
+    let out: u16 = 0
+    if kind == 0 {
+        if wide {
+            c.set_flag(FLAG_C, (v & 0x8000) != 0)
+            out = shl_u16_1(v)
+            c.nz16(out)
+        } else {
+            c.set_flag(FLAG_C, (v & 0x80) != 0)
+            out = (v << 1) & 0xff
+            c.nz8(out.to_u8())
+        }
+    } else if kind == 1 {
+        c.set_flag(FLAG_C, (v & 1) != 0)
+        out = if wide { shr_u16_1(v) } else { (v >> 1) & 0xff }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    } else if kind == 2 {
+        let cin = if c.flag_c() { 1u16 } else { 0u16 }
+        if wide {
+            c.set_flag(FLAG_C, (v & 0x8000) != 0)
+            out = shl_u16_1(v) | cin
+            c.nz16(out)
+        } else {
+            c.set_flag(FLAG_C, (v & 0x80) != 0)
+            out = ((v << 1) | cin) & 0xff
+            c.nz8(out.to_u8())
+        }
+    } else if kind == 3 {
+        let cin = if c.flag_c() { if wide { 0x8000u16 } else { 0x80u16 } } else { 0u16 }
+        c.set_flag(FLAG_C, (v & 1) != 0)
+        out = if wide { shr_u16_1(v) | cin } else { ((v >> 1) | cin) & 0xff }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    } else if kind == 4 {
+        out = if wide { add_u16(v, 1) } else { add_u8(v.to_u8(), 1).to_u16() }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    } else {
+        out = if wide { sub_u16(v, 1) } else { add_u8(v.to_u8(), 0xff).to_u16() }
+        if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
+    }
+    c.write_dp(mut b, addr, out)
+}
+
+priv fn Cpu.asl_a(mut c: Cpu) {
+    c.idle_keep()
+    if c.flag_m() {
+        let v = c.a.to_u8()
+        c.set_flag(FLAG_C, (v & 0x80) != 0)
+        let r = (v << 1) & 0xff
+        c.a = (c.a & 0xff00) | r.to_u16()
+        c.nz8(r)
+    } else {
+        c.set_flag(FLAG_C, (c.a & 0x8000) != 0)
+        c.a = shl_u16_1(c.a)
+        c.nz16(c.a)
+    }
+}
+
+priv fn Cpu.idle_keep(mut c: Cpu) {
+    // Accumulator ops use an internal cycle. Address is the next opcode fetch on many traces;
+    // record a generic idle at PBR:PC.
+    let pc = if c.pc == 0 { 0xffffu16 } else { c.pc - 1 }
+    let addr = (c.pbr.to_u32() << 16) | pc.to_u32()
+    let pins = c.pins(false, false, false, true, false)
+    c.record(addr, 0, false, pins)
+}
+
+priv fn Cpu.block_move(mut c: Cpu, mut b: Bus, decrement: bool) {
+    let dst = c.fetch8(mut b)
+    let src = c.fetch8(mut b)
+    c.dbr = dst
+    let src_addr = (src.to_u32() << 16) | c.x.to_u32()
+    let dst_addr = (dst.to_u32() << 16) | c.y.to_u32()
+    let val = c.read(mut b, src_addr, true, false, false, false)
+    c.write(mut b, dst_addr, val, false)
+    c.idle(mut b, dst_addr)
+    c.idle(mut b, dst_addr)
+    if decrement {
+        c.x = if c.flag_x() { sub_u16(c.x, 1) & 0xff } else { sub_u16(c.x, 1) }
+        c.y = if c.flag_x() { sub_u16(c.y, 1) & 0xff } else { sub_u16(c.y, 1) }
+    } else {
+        c.x = if c.flag_x() { add_u16(c.x, 1) & 0xff } else { add_u16(c.x, 1) }
+        c.y = if c.flag_x() { add_u16(c.y, 1) & 0xff } else { add_u16(c.y, 1) }
+    }
+    c.a = sub_u16(c.a, 1)
+    if c.a != 0xffff {
+        c.pc = sub_u16(c.pc, 3)
+    }
+}
+
+/// Execute one instruction. MVN/MVP move one byte and rewind PC until A is $FFFF,
+/// matching the hardware loop. The SingleStepTests harness repeats `step` until the
+/// block move finishes.
+pub fn Cpu.step(mut c: Cpu, mut b: Bus) {
+    c.fix_width()
+    if c.stopped { return }
+    if c.waiting {
+        if c.nmi_pending || (c.irq_pending && !c.flag_i()) {
+            c.waiting = false
+        } else {
+            c.idle_null()
+            return
+        }
+    }
+    if c.abort_pending {
+        c.abort_pending = false
+        c.interrupt(mut b, 0xffe8, 0xfff8, false)
+        return
+    }
+    if c.nmi_pending {
+        c.nmi_pending = false
+        c.interrupt(mut b, 0xffea, 0xfffa, false)
+        return
+    }
+    if c.irq_pending && !c.flag_i() {
+        c.interrupt(mut b, 0xffee, 0xfffe, false)
+        return
+    }
+    let op = c.fetch_op(mut b)
+    match op {
+        0x00 => { c.interrupt(mut b, 0xffe6, 0xfffe, true) }
+        0x02 => { c.interrupt(mut b, 0xffe4, 0xfff4, true) }
+        0xea => { c.idle_keep() }
+        0x42 => { let _ = c.fetch8(mut b) }
+        0xdb => { c.stopped = true; c.idle_keep(); c.idle_keep() }
+        0xcb => { c.waiting = true; c.idle_keep(); c.idle_keep(); c.idle_null() }
+        0x18 => { c.idle_keep(); c.set_flag(FLAG_C, false) }
+        0x38 => { c.idle_keep(); c.set_flag(FLAG_C, true) }
+        0x58 => { c.idle_keep(); c.set_flag(FLAG_I, false) }
+        0x78 => { c.idle_keep(); c.set_flag(FLAG_I, true) }
+        0xd8 => { c.idle_keep(); c.set_flag(FLAG_D, false) }
+        0xf8 => { c.idle_keep(); c.set_flag(FLAG_D, true) }
+        0xb8 => { c.idle_keep(); c.set_flag(FLAG_V, false) }
+        0xc2 => {
+            let m = c.fetch8(mut b)
+            c.idle_keep()
+            c.p = c.p & (m ^ 0xff)
+            c.fix_width()
+        }
+        0xe2 => {
+            let m = c.fetch8(mut b)
+            c.idle_keep()
+            c.p = c.p | m
+            c.fix_width()
+        }
+        0xfb => {
+            c.idle_keep()
+            let old_c = c.flag_c()
+            c.set_flag(FLAG_C, c.e)
+            c.e = old_c
+            c.fix_width()
+        }
+        0xeb => {
+            c.idle_keep()
+            c.idle_keep()
+            let lo = c.a & 0xff
+            let hi = (c.a >> 8) & 0xff
+            c.a = (lo << 8) | hi
+            c.nz8(c.a.to_u8())
+        }
+        0x1b => {
+            c.idle_keep()
+            c.s = c.a
+            if c.e { c.s = 0x0100 | (c.s & 0xff) }
+        }
+        0x3b => {
+            c.idle_keep()
+            c.a = c.s
+            c.nz16(c.a)
+        }
+        0x5b => {
+            c.idle_keep()
+            c.d = c.a
+            c.nz16(c.d)
+        }
+        0x7b => {
+            c.idle_keep()
+            c.a = c.d
+            c.nz16(c.a)
+        }
+        0x1a => {
+            c.idle_keep()
+            if c.flag_m() {
+                let r = add_u8(c.a.to_u8(), 1)
+                c.a = (c.a & 0xff00) | r.to_u16()
+                c.nz8(r)
+            } else {
+                c.a = add_u16(c.a, 1)
+                c.nz16(c.a)
+            }
+        }
+        0x3c => {
+            let a = c.addr_abs_idx(mut b, c.x, false)
+            let v = c.read_m(mut b, a)
+            if c.flag_m() {
+                c.set_flag(FLAG_Z, (c.a.to_u8() & v.to_u8()) == 0)
+                c.set_flag(FLAG_N, (v & 0x80) != 0)
+                c.set_flag(FLAG_V, (v & 0x40) != 0)
+            } else {
+                c.set_flag(FLAG_Z, (c.a & v) == 0)
+                c.set_flag(FLAG_N, (v & 0x8000) != 0)
+                c.set_flag(FLAG_V, (v & 0x4000) != 0)
+            }
+        }
+        0x3a => {
+            c.idle_keep()
+            if c.flag_m() {
+                let r = add_u8(c.a.to_u8(), 0xff)
+                c.a = (c.a & 0xff00) | r.to_u16()
+                c.nz8(r)
+            } else {
+                c.a = sub_u16(c.a, 1)
+                c.nz16(c.a)
+            }
+        }
+        0xe8 => {
+            c.idle_keep()
+            c.ldx_set(if c.flag_x() { add_u16(c.x, 1) & 0xff } else { add_u16(c.x, 1) })
+        }
+        0xca => {
+            c.idle_keep()
+            c.ldx_set(if c.flag_x() { add_u16(c.x, 0xff) & 0xff } else { sub_u16(c.x, 1) })
+        }
+        0xc8 => {
+            c.idle_keep()
+            c.ldy_set(if c.flag_x() { add_u16(c.y, 1) & 0xff } else { add_u16(c.y, 1) })
+        }
+        0x88 => {
+            c.idle_keep()
+            c.ldy_set(if c.flag_x() { add_u16(c.y, 0xff) & 0xff } else { sub_u16(c.y, 1) })
+        }
+        0xaa => { c.idle_keep(); c.ldx_set(if c.flag_x() { c.a & 0xff } else { c.a }) }
+        0xa8 => { c.idle_keep(); c.ldy_set(if c.flag_x() { c.a & 0xff } else { c.a }) }
+        0x8a => { c.idle_keep(); c.lda_set(c.x) }
+        0x98 => { c.idle_keep(); c.lda_set(c.y) }
+        0x9a => {
+            c.idle_keep()
+            c.s = if c.e { 0x0100 | (c.x & 0xff) } else { c.x }
+        }
+        0xba => { c.idle_keep(); c.ldx_set(if c.flag_x() { c.s & 0xff } else { c.s }) }
+        0x9b => { c.idle_keep(); c.y = if c.flag_x() { c.x & 0xff } else { c.x }; if c.flag_x() { c.nz8(c.y.to_u8()) } else { c.nz16(c.y) } }
+        0xbb => { c.idle_keep(); c.x = if c.flag_x() { c.y & 0xff } else { c.y }; if c.flag_x() { c.nz8(c.x.to_u8()) } else { c.nz16(c.x) } }
+        0x0a => { c.asl_a() }
+        0x4a => {
+            c.idle_keep()
+            if c.flag_m() {
+                let v = c.a.to_u8()
+                c.set_flag(FLAG_C, (v & 1) != 0)
+                let r = v >> 1
+                c.a = (c.a & 0xff00) | r.to_u16()
+                c.nz8(r)
+            } else {
+                c.set_flag(FLAG_C, (c.a & 1) != 0)
+                c.a = shr_u16_1(c.a)
+                c.nz16(c.a)
+            }
+        }
+        0x2a => {
+            c.idle_keep()
+            let cin = if c.flag_c() { 1u16 } else { 0u16 }
+            if c.flag_m() {
+                let v = c.a.to_u8()
+                c.set_flag(FLAG_C, (v & 0x80) != 0)
+                let r = ((v.to_u16() << 1) | cin).to_u8()
+                c.a = (c.a & 0xff00) | r.to_u16()
+                c.nz8(r)
+            } else {
+                c.set_flag(FLAG_C, (c.a & 0x8000) != 0)
+                c.a = shl_u16_1(c.a) | cin
+                c.nz16(c.a)
+            }
+        }
+        0x6a => {
+            c.idle_keep()
+            if c.flag_m() {
+                let v = c.a.to_u8()
+                let cin = if c.flag_c() { 0x80u8 } else { 0u8 }
+                c.set_flag(FLAG_C, (v & 1) != 0)
+                let r = (v >> 1) | cin
+                c.a = (c.a & 0xff00) | r.to_u16()
+                c.nz8(r)
+            } else {
+                let cin = if c.flag_c() { 0x8000u16 } else { 0u16 }
+                c.set_flag(FLAG_C, (c.a & 1) != 0)
+                c.a = shr_u16_1(c.a) | cin
+                c.nz16(c.a)
+            }
+        }
+        0x09 => { let v = c.imm_m(mut b); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x29 => { let v = c.imm_m(mut b); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x49 => { let v = c.imm_m(mut b); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x69 => { let v = c.imm_m(mut b); c.adc(v) }
+        0xe9 => { let v = c.imm_m(mut b); c.sbc(v) }
+        0xc9 => { let v = c.imm_m(mut b); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xe0 => { let v = c.imm_x(mut b); c.cmp_val(c.x, v, !c.flag_x()) }
+        0xc0 => { let v = c.imm_x(mut b); c.cmp_val(c.y, v, !c.flag_x()) }
+        0xa9 => { let v = c.imm_m(mut b); c.lda_set(v) }
+        0xa2 => { let v = c.imm_x(mut b); c.ldx_set(v) }
+        0xa0 => { let v = c.imm_x(mut b); c.ldy_set(v) }
+        0x89 => {
+            let v = c.imm_m(mut b)
+            if c.flag_m() { c.set_flag(FLAG_Z, (c.a.to_u8() & v.to_u8()) == 0) }
+            else { c.set_flag(FLAG_Z, (c.a & v) == 0) }
+        }
+        0x05 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x25 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x45 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x65 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.adc(v) }
+        0xe5 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.sbc(v) }
+        0xc5 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xa5 => { let a = c.addr_dir(mut b); let v = c.read_dp(mut b, a); c.lda_set(v) }
+        0x85 => { let a = c.addr_dir(mut b); c.write_dp(mut b, a, c.a) }
+        0xa6 => { let a = c.addr_dir(mut b); let v = c.read_x_dp(mut b, a); c.ldx_set(v) }
+        0x86 => { let a = c.addr_dir(mut b); c.write_x_dp(mut b, a, c.x) }
+        0xa4 => { let a = c.addr_dir(mut b); let v = c.read_x_dp(mut b, a); c.ldy_set(v) }
+        0x84 => { let a = c.addr_dir(mut b); c.write_x_dp(mut b, a, c.y) }
+        0x64 => { let a = c.addr_dir(mut b); c.write_dp(mut b, a, 0) }
+        0xe4 => { let a = c.addr_dir(mut b); let v = c.read_x_dp(mut b, a); c.cmp_val(c.x, v, !c.flag_x()) }
+        0xc4 => { let a = c.addr_dir(mut b); let v = c.read_x_dp(mut b, a); c.cmp_val(c.y, v, !c.flag_x()) }
+        0x24 => {
+            let a = c.addr_dir(mut b)
+            let v = c.read_dp(mut b, a)
+            if c.flag_m() {
+                c.set_flag(FLAG_Z, (c.a.to_u8() & v.to_u8()) == 0)
+                c.set_flag(FLAG_N, (v & 0x80) != 0)
+                c.set_flag(FLAG_V, (v & 0x40) != 0)
+            } else {
+                c.set_flag(FLAG_Z, (c.a & v) == 0)
+                c.set_flag(FLAG_N, (v & 0x8000) != 0)
+                c.set_flag(FLAG_V, (v & 0x4000) != 0)
+            }
+        }
+        0x06 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 0) }
+        0x46 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 1) }
+        0x26 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 2) }
+        0x66 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 3) }
+        0xe6 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 4) }
+        0xc6 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 5) }
+        0x04 => {
+            let a = c.addr_dir(mut b)
+            let v = c.read_dp(mut b, a)
+            c.idle(mut b, a)
+            c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
+            c.write_dp(mut b, a, v | (if c.flag_m() { c.a & 0xff } else { c.a }))
+        }
+        0x14 => {
+            let a = c.addr_dir(mut b)
+            let v = c.read_dp(mut b, a)
+            c.idle(mut b, a)
+            c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
+            let mask = if c.flag_m() { (c.a & 0xff) ^ 0xff } else { c.a ^ 0xffff }
+            c.write_dp(mut b, a, v & mask)
+        }
+        0x15 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x35 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x55 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x75 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.adc(v) }
+        0xf5 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.sbc(v) }
+        0xd5 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xb5 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.lda_set(v) }
+        0x95 => { let a = c.addr_dir_idx(mut b, c.x); c.write_dp(mut b, a, c.a) }
+        0xb4 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_x_dp(mut b, a); c.ldy_set(v) }
+        0x94 => { let a = c.addr_dir_idx(mut b, c.x); c.write_x_dp(mut b, a, c.y) }
+        0x74 => { let a = c.addr_dir_idx(mut b, c.x); c.write_dp(mut b, a, 0) }
+        0x16 => { let a = c.addr_dir_idx(mut b, c.x); c.rmw_dp(mut b, a, 0) }
+        0x56 => { let a = c.addr_dir_idx(mut b, c.x); c.rmw_dp(mut b, a, 1) }
+        0x36 => { let a = c.addr_dir_idx(mut b, c.x); c.rmw_dp(mut b, a, 2) }
+        0x76 => { let a = c.addr_dir_idx(mut b, c.x); c.rmw_dp(mut b, a, 3) }
+        0xf6 => { let a = c.addr_dir_idx(mut b, c.x); c.rmw_dp(mut b, a, 4) }
+        0xd6 => { let a = c.addr_dir_idx(mut b, c.x); c.rmw_dp(mut b, a, 5) }
+        0x34 => {
+            let a = c.addr_dir_idx(mut b, c.x)
+            let v = c.read_dp(mut b, a)
+            if c.flag_m() {
+                c.set_flag(FLAG_Z, (c.a.to_u8() & v.to_u8()) == 0)
+                c.set_flag(FLAG_N, (v & 0x80) != 0)
+                c.set_flag(FLAG_V, (v & 0x40) != 0)
+            } else {
+                c.set_flag(FLAG_Z, (c.a & v) == 0)
+                c.set_flag(FLAG_N, (v & 0x8000) != 0)
+                c.set_flag(FLAG_V, (v & 0x4000) != 0)
+            }
+        }
+        0xb6 => { let a = c.addr_dir_idx(mut b, c.y); let v = c.read_x_dp(mut b, a); c.ldx_set(v) }
+        0x96 => { let a = c.addr_dir_idx(mut b, c.y); c.write_x_dp(mut b, a, c.x) }
+        0x0d => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x2d => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x4d => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x6d => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xed => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xcd => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xad => { let a = c.addr_abs(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x8d => { let a = c.addr_abs(mut b); c.write_m(mut b, a, c.a) }
+        0xae => { let a = c.addr_abs(mut b); let v = c.read_x(mut b, a); c.ldx_set(v) }
+        0x8e => { let a = c.addr_abs(mut b); c.write_x(mut b, a, c.x) }
+        0xac => { let a = c.addr_abs(mut b); let v = c.read_x(mut b, a); c.ldy_set(v) }
+        0x8c => { let a = c.addr_abs(mut b); c.write_x(mut b, a, c.y) }
+        0x9c => { let a = c.addr_abs(mut b); c.write_m(mut b, a, 0) }
+        0xec => { let a = c.addr_abs(mut b); let v = c.read_x(mut b, a); c.cmp_val(c.x, v, !c.flag_x()) }
+        0xcc => { let a = c.addr_abs(mut b); let v = c.read_x(mut b, a); c.cmp_val(c.y, v, !c.flag_x()) }
+        0x2c => {
+            let a = c.addr_abs(mut b)
+            let v = c.read_m(mut b, a)
+            if c.flag_m() {
+                c.set_flag(FLAG_Z, (c.a.to_u8() & v.to_u8()) == 0)
+                c.set_flag(FLAG_N, (v & 0x80) != 0)
+                c.set_flag(FLAG_V, (v & 0x40) != 0)
+            } else {
+                c.set_flag(FLAG_Z, (c.a & v) == 0)
+                c.set_flag(FLAG_N, (v & 0x8000) != 0)
+                c.set_flag(FLAG_V, (v & 0x4000) != 0)
+            }
+        }
+        0x0e => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 0) }
+        0x4e => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 1) }
+        0x2e => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 2) }
+        0x6e => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 3) }
+        0xee => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 4) }
+        0xce => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 5) }
+        0x0c => {
+            let a = c.addr_abs(mut b)
+            let v = c.read_m(mut b, a)
+            c.idle(mut b, a)
+            c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
+            c.write_m(mut b, a, v | (if c.flag_m() { c.a & 0xff } else { c.a }))
+        }
+        0x1c => {
+            let a = c.addr_abs(mut b)
+            let v = c.read_m(mut b, a)
+            c.idle(mut b, a)
+            c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
+            let mask = if c.flag_m() { (c.a & 0xff) ^ 0xff } else { c.a ^ 0xffff }
+            c.write_m(mut b, a, v & mask)
+        }
+        0x1d => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x3d => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x5d => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x7d => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.adc(v) }
+        0xfd => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xdd => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xbd => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x9d => { let a = c.addr_abs_idx(mut b, c.x, true); c.write_m(mut b, a, c.a) }
+        0xbc => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_x(mut b, a); c.ldy_set(v) }
+        0x9e => { let a = c.addr_abs_idx(mut b, c.x, true); c.write_m(mut b, a, 0) }
+        0x1e => { let a = c.addr_abs_idx(mut b, c.x, true); c.rmw_m(mut b, a, 0) }
+        0x5e => { let a = c.addr_abs_idx(mut b, c.x, true); c.rmw_m(mut b, a, 1) }
+        0x3e => { let a = c.addr_abs_idx(mut b, c.x, true); c.rmw_m(mut b, a, 2) }
+        0x7e => { let a = c.addr_abs_idx(mut b, c.x, true); c.rmw_m(mut b, a, 3) }
+        0xfe => { let a = c.addr_abs_idx(mut b, c.x, true); c.rmw_m(mut b, a, 4) }
+        0xde => { let a = c.addr_abs_idx(mut b, c.x, true); c.rmw_m(mut b, a, 5) }
+        0x19 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x39 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x59 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x79 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.adc(v) }
+        0xf9 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xd9 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xb9 => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x99 => { let a = c.addr_abs_idx(mut b, c.y, true); c.write_m(mut b, a, c.a) }
+        0xbe => { let a = c.addr_abs_idx(mut b, c.y, false); let v = c.read_x(mut b, a); c.ldx_set(v) }
+        0x0f => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x2f => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x4f => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x6f => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xef => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xcf => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xaf => { let a = c.addr_long(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x8f => { let a = c.addr_long(mut b); c.write_m(mut b, a, c.a) }
+        0x1f => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x3f => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x5f => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x7f => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xff => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xdf => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xbf => { let a = c.addr_long_x(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x9f => { let a = c.addr_long_x(mut b); c.write_m(mut b, a, c.a) }
+        0x12 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x32 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x52 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x72 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xf2 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xd2 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xb2 => { let a = c.addr_dir_ind(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x92 => { let a = c.addr_dir_ind(mut b); c.write_m(mut b, a, c.a) }
+        0x01 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x21 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x41 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x61 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xe1 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xc1 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xa1 => { let a = c.addr_dir_ind_x(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x81 => { let a = c.addr_dir_ind_x(mut b); c.write_m(mut b, a, c.a) }
+        0x11 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x31 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x51 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x71 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.adc(v) }
+        0xf1 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xd1 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xb1 => { let a = c.addr_dir_ind_y(mut b, false); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x91 => { let a = c.addr_dir_ind_y(mut b, true); c.write_m(mut b, a, c.a) }
+        0x07 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x27 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x47 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x67 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xe7 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xc7 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xa7 => { let a = c.addr_dir_long(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x87 => { let a = c.addr_dir_long(mut b); c.write_m(mut b, a, c.a) }
+        0x17 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x37 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x57 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x77 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xf7 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xd7 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xb7 => { let a = c.addr_dir_long_y(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x97 => { let a = c.addr_dir_long_y(mut b); c.write_m(mut b, a, c.a) }
+        0x03 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x23 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x43 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x63 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xe3 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xc3 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xa3 => { let a = c.addr_sr(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x83 => { let a = c.addr_sr(mut b); c.write_m(mut b, a, c.a) }
+        0x13 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
+        0x33 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
+        0x53 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a ^ v) & 0xff } else { c.a ^ v }) }
+        0x73 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.adc(v) }
+        0xf3 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.sbc(v) }
+        0xd3 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.cmp_val(c.a, v, !c.flag_m()) }
+        0xb3 => { let a = c.addr_sr_y(mut b); let v = c.read_m(mut b, a); c.lda_set(v) }
+        0x93 => { let a = c.addr_sr_y(mut b); c.write_m(mut b, a, c.a) }
+        0x10 => { c.branch(mut b, !c.flag_n()) }
+        0x30 => { c.branch(mut b, c.flag_n()) }
+        0x50 => { c.branch(mut b, !c.flag_v()) }
+        0x70 => { c.branch(mut b, c.flag_v()) }
+        0x90 => { c.branch(mut b, !c.flag_c()) }
+        0xb0 => { c.branch(mut b, c.flag_c()) }
+        0xd0 => { c.branch(mut b, !c.flag_z()) }
+        0xf0 => { c.branch(mut b, c.flag_z()) }
+        0x80 => { c.branch(mut b, true) }
+        0x82 => {
+            let rel = c.fetch16(mut b)
+            c.idle(mut b, c.last_fetch_addr())
+            c.pc = add_u16(c.pc, rel)
+        }
+        0x4c => { let aa = c.fetch16(mut b); c.pc = aa }
+        0x5c => { let addr = c.fetch24(mut b); c.pbr = (addr >> 16).to_u8(); c.pc = addr.to_u16() }
+        0x6c => {
+            let ptr = c.fetch16(mut b)
+            let lo = c.read(mut b, ptr.to_u32(), true, false, false, false).to_u16()
+            let hi = c.read(mut b, add_u16(ptr, 1).to_u32(), true, false, false, false).to_u16()
+            c.pc = lo | (hi << 8)
+        }
+        0x7c => {
+            let aa = c.fetch16(mut b)
+            c.idle(mut b, c.last_fetch_addr())
+            let ptr = add_u16(aa, c.x)
+            let base = (c.pbr.to_u32() << 16) | ptr.to_u32()
+            let lo = c.read(mut b, base, true, false, false, false).to_u16()
+            let hi = c.read(mut b, (c.pbr.to_u32() << 16) | add_u16(ptr, 1).to_u32(), true, false, false, false).to_u16()
+            c.pc = lo | (hi << 8)
+        }
+        0xdc => {
+            let ptr = c.fetch16(mut b)
+            let lo = c.read(mut b, ptr.to_u32(), true, false, false, false).to_u16()
+            let hi = c.read(mut b, add_u16(ptr, 1).to_u32(), true, false, false, false).to_u16()
+            let bk = c.read(mut b, add_u16(ptr, 2).to_u32(), true, false, false, false)
+            c.pc = lo | (hi << 8)
+            c.pbr = bk
+        }
+        0x20 => {
+            let aa = c.fetch16(mut b)
+            c.idle(mut b, c.last_fetch_addr())
+            let ret = sub_u16(c.pc, 1)
+            c.push8(mut b, (ret >> 8).to_u8(), true)
+            c.push8(mut b, ret.to_u8(), true)
+            c.pc = aa
+        }
+        0xfc => {
+            let aa = c.fetch16(mut b)
+            let ret = sub_u16(c.pc, 1)
+            c.push8(mut b, (ret >> 8).to_u8(), false)
+            c.push8(mut b, ret.to_u8(), false)
+            c.idle(mut b, c.last_fetch_addr())
+            let ptr = add_u16(aa, c.x)
+            let base = (c.pbr.to_u32() << 16) | ptr.to_u32()
+            let lo = c.read(mut b, base, true, false, false, false).to_u16()
+            let hi = c.read(mut b, (c.pbr.to_u32() << 16) | add_u16(ptr, 1).to_u32(), true, false, false, false).to_u16()
+            c.pc = lo | (hi << 8)
+        }
+        0x22 => {
+            let addr = c.fetch24(mut b)
+            c.idle(mut b, c.last_fetch_addr())
+            c.push8(mut b, c.pbr, false)
+            let ret = sub_u16(c.pc, 1)
+            c.push8(mut b, (ret >> 8).to_u8(), false)
+            c.push8(mut b, ret.to_u8(), false)
+            c.pbr = (addr >> 16).to_u8()
+            c.pc = addr.to_u16()
+        }
+        0x60 => {
+            c.idle_keep()
+            c.idle_keep()
+            let lo = c.pull8(mut b, true).to_u16()
+            let hi = c.pull8(mut b, true).to_u16()
+            c.pc = add_u16(lo | (hi << 8), 1)
+            c.idle(mut b, c.last_fetch_addr())
+        }
+        0x6b => {
+            c.idle_keep()
+            c.idle_keep()
+            let lo = c.pull8(mut b, false).to_u16()
+            let hi = c.pull8(mut b, false).to_u16()
+            c.pbr = c.pull8(mut b, false)
+            c.pc = add_u16(lo | (hi << 8), 1)
+        }
+        0x40 => {
+            c.idle_keep()
+            c.idle_keep()
+            c.p = c.pull8(mut b, true)
+            let lo = c.pull8(mut b, true).to_u16()
+            let hi = c.pull8(mut b, true).to_u16()
+            c.pc = lo | (hi << 8)
+            if !c.e { c.pbr = c.pull8(mut b, false) }
+            c.fix_width()
+        }
+        0x48 => { c.idle_keep(); if c.flag_m() { c.push8(mut b, c.a.to_u8(), true) } else { c.push8(mut b, (c.a >> 8).to_u8(), false); c.push8(mut b, c.a.to_u8(), false) } }
+        0x68 => {
+            c.idle_keep(); c.idle_keep()
+            if c.flag_m() {
+                let v = c.pull8(mut b, true)
+                c.a = (c.a & 0xff00) | v.to_u16()
+                c.nz8(v)
+            } else {
+                let lo = c.pull8(mut b, false).to_u16()
+                let hi = c.pull8(mut b, false).to_u16()
+                c.a = lo | (hi << 8)
+                c.nz16(c.a)
+            }
+        }
+        0xda => { c.idle_keep(); if c.flag_x() { c.push8(mut b, c.x.to_u8(), true) } else { c.push8(mut b, (c.x >> 8).to_u8(), false); c.push8(mut b, c.x.to_u8(), false) } }
+        0xfa => {
+            c.idle_keep(); c.idle_keep()
+            if c.flag_x() {
+                let v = c.pull8(mut b, true).to_u16()
+                c.ldx_set(v)
+            } else {
+                let lo = c.pull8(mut b, false).to_u16()
+                let hi = c.pull8(mut b, false).to_u16()
+                c.ldx_set(lo | (hi << 8))
+            }
+        }
+        0x5a => { c.idle_keep(); if c.flag_x() { c.push8(mut b, c.y.to_u8(), true) } else { c.push8(mut b, (c.y >> 8).to_u8(), false); c.push8(mut b, c.y.to_u8(), false) } }
+        0x7a => {
+            c.idle_keep(); c.idle_keep()
+            if c.flag_x() {
+                let v = c.pull8(mut b, true).to_u16()
+                c.ldy_set(v)
+            } else {
+                let lo = c.pull8(mut b, false).to_u16()
+                let hi = c.pull8(mut b, false).to_u16()
+                c.ldy_set(lo | (hi << 8))
+            }
+        }
+        0x08 => { c.idle_keep(); c.push8(mut b, if c.e { c.p | FLAG_B | FLAG_X } else { c.p }, true) }
+        0x28 => { c.idle_keep(); c.idle_keep(); c.p = c.pull8(mut b, true); c.fix_width() }
+        0x8b => { c.idle_keep(); c.push8(mut b, c.dbr, false) }
+        0xab => { c.idle_keep(); c.idle_keep(); c.dbr = c.pull8(mut b, false); c.nz8(c.dbr) }
+        0x0b => { c.idle_keep(); c.push8(mut b, (c.d >> 8).to_u8(), false); c.push8(mut b, c.d.to_u8(), false) }
+        0x2b => {
+            c.idle_keep(); c.idle_keep()
+            let lo = c.pull8(mut b, false).to_u16()
+            let hi = c.pull8(mut b, false).to_u16()
+            c.d = lo | (hi << 8)
+            c.nz16(c.d)
+        }
+        0x4b => { c.idle_keep(); c.push8(mut b, c.pbr, false) }
+        0xf4 => {
+            let v = c.fetch16(mut b)
+            c.push8(mut b, (v >> 8).to_u8(), false)
+            c.push8(mut b, v.to_u8(), false)
+        }
+        0xd4 => {
+            let off = c.fetch8(mut b)
+            if (c.d & 0xff) != 0 { c.idle(mut b, c.last_fetch_addr()) }
+            let ptr = c.direct_addr(off)
+            let lo = c.read(mut b, ptr.to_u32(), true, false, false, false).to_u16()
+            let hi = c.read(mut b, add_u16(ptr, 1).to_u32(), true, false, false, false).to_u16()
+            let v = lo | (hi << 8)
+            c.push8(mut b, (v >> 8).to_u8(), false)
+            c.push8(mut b, v.to_u8(), false)
+        }
+        0x62 => {
+            let rel = c.fetch16(mut b)
+            c.idle(mut b, c.last_fetch_addr())
+            let v = add_u16(c.pc, rel)
+            c.push8(mut b, (v >> 8).to_u8(), false)
+            c.push8(mut b, v.to_u8(), false)
+        }
+        0x54 => { c.block_move(mut b, false) }
+        0x44 => { c.block_move(mut b, true) }
+    }
+    c.fix_width()
+}
