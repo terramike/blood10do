@@ -1,0 +1,266 @@
+/// Clean-room SNES DMA and HDMA.
+/// Sources: SNESdev wiki DMA registers and HDMA table format.
+namespace blood10do
+
+@derive(Copy)
+pub struct DmaChannel {
+    pub dmap: u8
+    pub bbad: u8
+    pub a1t: u16
+    pub a1b: u8
+    pub das: u16
+    pub dasb: u8
+    pub a2a: u16
+    pub nltr: u8
+    pub unused: u8
+    pub hdma_active: bool
+    pub hdma_do_transfer: bool
+}
+
+pub struct Dma {
+    pub ch: Vec<DmaChannel>
+    pub mdmaen: u8
+    pub hdmaen: u8
+}
+
+priv fn DmaChannel.new() -> DmaChannel {
+    DmaChannel {
+        dmap: 0xff,
+        bbad: 0xff,
+        a1t: 0xffff,
+        a1b: 0xff,
+        das: 0xffff,
+        dasb: 0xff,
+        a2a: 0xffff,
+        nltr: 0xff,
+        unused: 0xff,
+        hdma_active: false,
+        hdma_do_transfer: false,
+    }
+}
+
+pub fn Dma.new() -> Dma {
+    let ch: Vec<DmaChannel> = []
+    let i: u64 = 0
+    while i < 8 {
+        ch.push(DmaChannel.new())
+        i += 1
+    }
+    Dma { ch, mdmaen: 0, hdmaen: 0 }
+}
+
+pub fn Dma.reset(mut d: Dma) {
+    d.mdmaen = 0
+    d.hdmaen = 0
+    let i: u64 = 0
+    while i < 8 {
+        d.ch[i].hdma_active = false
+        d.ch[i].hdma_do_transfer = false
+        i += 1
+    }
+}
+
+priv fn pattern_len(dmap: u8) -> u8 {
+    let p = dmap & 7
+    if p == 0 { 1 } else if p == 1 || p == 2 || p == 6 { 2 } else { 4 }
+}
+
+priv fn pattern_off(dmap: u8, step: u8) -> u8 {
+    let p = dmap & 7
+    if p == 0 { 0 }
+    else if p == 1 { step & 1 }
+    else if p == 2 || p == 6 { 0 }
+    else if p == 3 || p == 7 { (step >> 1) & 1 }
+    else if p == 4 { step & 3 }
+    else { step & 1 }
+}
+
+pub fn Dma.read(d: Dma, addr: u16) -> u8 {
+    let a = addr & 0x7f
+    let n = ((a >> 4) & 7).to_u64()
+    let r = a & 0x0f
+    let c = d.ch[n]
+    if r == 0 { c.dmap }
+    else if r == 1 { c.bbad }
+    else if r == 2 { c.a1t.to_u8() }
+    else if r == 3 { (c.a1t >> 8).to_u8() }
+    else if r == 4 { c.a1b }
+    else if r == 5 { c.das.to_u8() }
+    else if r == 6 { (c.das >> 8).to_u8() }
+    else if r == 7 { c.dasb }
+    else if r == 8 { c.a2a.to_u8() }
+    else if r == 9 { (c.a2a >> 8).to_u8() }
+    else if r == 0x0a { c.nltr }
+    else { c.unused }
+}
+
+pub fn Dma.write(mut d: Dma, addr: u16, val: u8) {
+    let a = addr & 0x7f
+    let n = ((a >> 4) & 7).to_u64()
+    let r = a & 0x0f
+    if r == 0 { d.ch[n].dmap = val }
+    else if r == 1 { d.ch[n].bbad = val }
+    else if r == 2 { d.ch[n].a1t = (d.ch[n].a1t & 0xff00) | val.to_u16() }
+    else if r == 3 { d.ch[n].a1t = (d.ch[n].a1t & 0x00ff) | (val.to_u16() << 8) }
+    else if r == 4 { d.ch[n].a1b = val }
+    else if r == 5 { d.ch[n].das = (d.ch[n].das & 0xff00) | val.to_u16() }
+    else if r == 6 { d.ch[n].das = (d.ch[n].das & 0x00ff) | (val.to_u16() << 8) }
+    else if r == 7 { d.ch[n].dasb = val }
+    else if r == 8 { d.ch[n].a2a = (d.ch[n].a2a & 0xff00) | val.to_u16() }
+    else if r == 9 { d.ch[n].a2a = (d.ch[n].a2a & 0x00ff) | (val.to_u16() << 8) }
+    else if r == 0x0a { d.ch[n].nltr = val }
+    else { d.ch[n].unused = val }
+}
+
+@overflow(wrap)
+priv fn a_inc(addr: u16, mode: u8) -> u16 {
+    if mode == 0 { addr + 1 }
+    else if mode == 2 { addr - 1 }
+    else { addr }
+}
+
+priv fn dma_abus_ok(addr: u32) -> bool {
+    let off = addr & 0xffff
+    let bank = (addr >> 16) & 0xff
+    if bank <= 0x3f || (bank >= 0x80 && bank <= 0xbf) {
+        if off >= 0x2100 && off <= 0x21ff { return false }
+        if off >= 0x4000 && off <= 0x41ff { return false }
+        if off >= 0x4200 && off <= 0x421f { return false }
+        if off >= 0x4300 && off <= 0x437f { return false }
+    }
+    true
+}
+
+/// Run general-purpose DMA for every channel bit set in MDMAEN.
+pub fn Bus.run_dma(mut b: Bus, mask: u8) {
+    b.dma.mdmaen = mask
+    let n: u64 = 0
+    while n < 8 {
+        if (mask & (1 << n.to_u8())) != 0 {
+            b.dma_channel(n)
+        }
+        n += 1
+    }
+    b.dma.mdmaen = 0
+}
+
+@overflow(wrap)
+priv fn Bus.dma_channel(mut b: Bus, n: u64) {
+    let dmap = b.dma.ch[n].dmap
+    let bbad = b.dma.ch[n].bbad
+    let bank = b.dma.ch[n].a1b
+    let dir_b_to_a = (dmap & 0x80) != 0
+    let adj = (dmap >> 3) & 3
+    let count = b.dma.ch[n].das
+    if count == 0 { count = 0 } 
+    let left = if b.dma.ch[n].das == 0 { 65536u32 } else { b.dma.ch[n].das.to_u32() }
+    let step: u8 = 0
+    let plen = pattern_len(dmap)
+    while left > 0 {
+        let a_addr = (bank.to_u32() << 16) | b.dma.ch[n].a1t.to_u32()
+        let b_addr = 0x2100 | ((bbad + pattern_off(dmap, step)).to_u16())
+        if dir_b_to_a {
+            let v = b.read_b(b_addr)
+            if dma_abus_ok(a_addr) { b.write(a_addr, v) }
+        } else {
+            let v = if dma_abus_ok(a_addr) { b.read(a_addr) } else { b.open_bus }
+            b.write_b(b_addr, v)
+        }
+        b.dma.ch[n].a1t = a_inc(b.dma.ch[n].a1t, adj)
+        left -= 1
+        step = step + 1
+        if step >= plen { step = 0 }
+    }
+    b.dma.ch[n].das = 0
+}
+
+pub fn Bus.hdma_init(mut b: Bus) {
+    let n: u64 = 0
+    while n < 8 {
+        if (b.dma.hdmaen & (1 << n.to_u8())) != 0 {
+            b.dma.ch[n].a2a = b.dma.ch[n].a1t
+            b.dma.ch[n].hdma_active = true
+            b.hdma_reload(n)
+        } else {
+            b.dma.ch[n].hdma_active = false
+            b.dma.ch[n].hdma_do_transfer = false
+        }
+        n += 1
+    }
+}
+
+@overflow(wrap)
+priv fn Bus.hdma_reload(mut b: Bus, n: u64) {
+    let bank = b.dma.ch[n].a1b
+    let addr = (bank.to_u32() << 16) | b.dma.ch[n].a2a.to_u32()
+    let hdr = b.read(addr)
+    b.dma.ch[n].a2a = b.dma.ch[n].a2a + 1
+    if hdr == 0 {
+        b.dma.ch[n].hdma_active = false
+        b.dma.ch[n].hdma_do_transfer = false
+        b.dma.ch[n].nltr = 0
+        return
+    }
+    b.dma.ch[n].nltr = hdr
+    b.dma.ch[n].hdma_do_transfer = true
+    if (b.dma.ch[n].dmap & 0x40) != 0 {
+        let lo = b.read((bank.to_u32() << 16) | b.dma.ch[n].a2a.to_u32())
+        b.dma.ch[n].a2a = b.dma.ch[n].a2a + 1
+        let hi = b.read((bank.to_u32() << 16) | b.dma.ch[n].a2a.to_u32())
+        b.dma.ch[n].a2a = b.dma.ch[n].a2a + 1
+        b.dma.ch[n].das = lo.to_u16() | (hi.to_u16() << 8)
+    }
+}
+
+@overflow(wrap)
+priv fn Bus.hdma_transfer(mut b: Bus, n: u64) {
+    let dmap = b.dma.ch[n].dmap
+    let bbad = b.dma.ch[n].bbad
+    let plen = pattern_len(dmap)
+    let indirect = (dmap & 0x40) != 0
+    let dir_b_to_a = (dmap & 0x80) != 0
+    let step: u8 = 0
+    while step < plen {
+        let b_addr = 0x2100 | ((bbad + pattern_off(dmap, step)).to_u16())
+        let a_addr = if indirect {
+            (b.dma.ch[n].dasb.to_u32() << 16) | b.dma.ch[n].das.to_u32()
+        } else {
+            (b.dma.ch[n].a1b.to_u32() << 16) | b.dma.ch[n].a2a.to_u32()
+        }
+        if dir_b_to_a {
+            let v = b.read_b(b_addr)
+            if dma_abus_ok(a_addr) { b.write(a_addr, v) }
+        } else {
+            let v = if dma_abus_ok(a_addr) { b.read(a_addr) } else { b.open_bus }
+            b.write_b(b_addr, v)
+        }
+        if indirect { b.dma.ch[n].das = b.dma.ch[n].das + 1 }
+        else { b.dma.ch[n].a2a = b.dma.ch[n].a2a + 1 }
+        step = step + 1
+    }
+}
+
+@overflow(wrap)
+pub fn Bus.hdma_scanline(mut b: Bus) {
+    let n: u64 = 0
+    while n < 8 {
+        if b.dma.ch[n].hdma_active {
+            if b.dma.ch[n].hdma_do_transfer {
+                b.hdma_transfer(n)
+            }
+            let lines = b.dma.ch[n].nltr & 0x7f
+            let repeat = (b.dma.ch[n].nltr & 0x80) != 0
+            if lines == 0 {
+                b.hdma_reload(n)
+            } else {
+                b.dma.ch[n].nltr = (b.dma.ch[n].nltr & 0x80) | (lines - 1)
+                if (b.dma.ch[n].nltr & 0x7f) == 0 {
+                    b.hdma_reload(n)
+                } else {
+                    b.dma.ch[n].hdma_do_transfer = repeat
+                }
+            }
+        }
+        n += 1
+    }
+}

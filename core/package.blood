@@ -1,4 +1,4 @@
-/// `blood10do`: the SNES core. Phase 0 holds a framebuffer, input, and a frame counter.
+/// `blood10do`: the SNES core. Phase 2 adds a scanline PPU, DMA/HDMA, and SNES I/O.
 /// No host access. Unset `caps` would allow every capability in Blood 0.0.23.
 Package {
     name: "blood10do"

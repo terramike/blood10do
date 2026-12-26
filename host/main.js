@@ -125,7 +125,9 @@
       ". SMC header stripped: " + (stripped ? "yes" : "no") +
       ". " + support +
       ". Load code " + rc +
-      ". Phase 1 keeps the test canvas until the PPU lands."
+      (supported && rc === 0
+        ? ". Running the scanline PPU."
+        : ". Test canvas stays because this image is not a supported cartridge.")
     );
   }
 

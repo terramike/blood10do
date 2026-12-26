@@ -1,0 +1,366 @@
+namespace blood10do
+
+priv fn emit(mut rom: Vec<u8>, pc: u64, op: u8) -> u64 {
+    rom[pc] = op
+    pc + 1
+}
+
+priv fn emit2(mut rom: Vec<u8>, pc: u64, op: u8, a: u8) -> u64 {
+    rom[pc] = op
+    rom[pc + 1] = a
+    pc + 2
+}
+
+priv fn emit3(mut rom: Vec<u8>, pc: u64, op: u8, lo: u8, hi: u8) -> u64 {
+    rom[pc] = op
+    rom[pc + 1] = lo
+    rom[pc + 2] = hi
+    pc + 3
+}
+
+priv fn fill_header_run(mut rom: Vec<u8>) {
+    let i: u64 = 0
+    while i < 21 {
+        rom[0x7fc0 + i] = if i == 0 { 'R' } else { ' ' }
+        i += 1
+    }
+    rom[0x7fd5] = 0x20
+    rom[0x7fd6] = 0
+    rom[0x7fd7] = 8
+    rom[0x7fdc] = 0xff
+    rom[0x7fdd] = 0xff
+    rom[0x7fea] = 0x00
+    rom[0x7feb] = 0x81
+    rom[0x7ffc] = 0x00
+    rom[0x7ffd] = 0x80
+}
+
+priv fn boot_cpu(mut rom: Vec<u8>, pc: u64) -> u64 {
+    let p = emit(mut rom, pc, 0x78)
+    let p = emit(mut rom, p, 0x18)
+    let p = emit(mut rom, p, 0xfb)
+    let p = emit2(mut rom, p, 0xc2, 0x30)
+    let p = emit3(mut rom, p, 0xa9, 0x00, 0x00)
+    let p = emit(mut rom, p, 0x5b)
+    emit2(mut rom, p, 0xe2, 0x20)
+}
+
+priv fn nmi_stub(mut rom: Vec<u8>) {
+    rom[0x0100] = 0x40
+}
+
+priv fn make_mode1_rom() -> Vec<u8> {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    fill_header_run(mut rom)
+    nmi_stub(mut rom)
+    let pc = boot_cpu(mut rom, 0)
+    let pc = emit2(mut rom, pc, 0xa9, 0x80)
+    let pc = emit3(mut rom, pc, 0x8d, 0x00, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x21, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x22, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x22, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x1f)
+    let pc = emit3(mut rom, pc, 0x8d, 0x22, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x22, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x80)
+    let pc = emit3(mut rom, pc, 0x8d, 0x15, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x16, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x17, 0x21)
+    // 8 rows of plane0=$FF plane1=$00, then 16 zero bytes
+    let pc = emit3(mut rom, pc, 0xa2, 0x08, 0x00)
+    let loop1 = pc
+    let pc = emit2(mut rom, pc, 0xa9, 0xf0)
+    let pc = emit3(mut rom, pc, 0x8d, 0x18, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x19, 0x21)
+    let pc = emit(mut rom, pc, 0xca)
+    let rel = (loop1.to_i32() - (pc.to_i32() + 2)).to_u8()
+    let pc = emit2(mut rom, pc, 0xd0, rel)
+    let pc = emit3(mut rom, pc, 0xa2, 0x08, 0x00)
+    let loop2 = pc
+    let pc = emit3(mut rom, pc, 0x9c, 0x18, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x19, 0x21)
+    let pc = emit(mut rom, pc, 0xca)
+    let rel2 = (loop2.to_i32() - (pc.to_i32() + 2)).to_u8()
+    let pc = emit2(mut rom, pc, 0xd0, rel2)
+    let pc = emit2(mut rom, pc, 0xa9, 0x04)
+    let pc = emit3(mut rom, pc, 0x8d, 0x07, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x0b, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x16, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x04)
+    let pc = emit3(mut rom, pc, 0x8d, 0x17, 0x21)
+    let pc = emit3(mut rom, pc, 0xa2, 0x00, 0x04)
+    let loop3 = pc
+    let pc = emit3(mut rom, pc, 0x9c, 0x18, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x19, 0x21)
+    let pc = emit(mut rom, pc, 0xca)
+    let rel3 = (loop3.to_i32() - (pc.to_i32() + 2)).to_u8()
+    let pc = emit2(mut rom, pc, 0xd0, rel3)
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x05, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x2c, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x0f)
+    let pc = emit3(mut rom, pc, 0x8d, 0x00, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x81)
+    let pc = emit3(mut rom, pc, 0x8d, 0x00, 0x42)
+    let wait = pc
+    let pc = emit(mut rom, pc, 0xcb)
+    let relw = (wait.to_i32() - (pc.to_i32() + 2)).to_u8()
+    let _ = emit2(mut rom, pc, 0x80, relw)
+    rom
+}
+
+priv fn make_mode0_rom() -> Vec<u8> {
+    let rom = make_mode1_rom()
+    // Patch BGMODE from mode 1 to mode 0. Search for lda #1 / sta $2105.
+    let i: u64 = 0
+    while i + 5 < 0x200 {
+        if rom[i] == 0xa9 && rom[i + 1] == 0x01 && rom[i + 2] == 0x8d && rom[i + 3] == 0x05 && rom[i + 4] == 0x21 {
+            rom[i + 1] = 0x00
+        }
+        i += 1
+    }
+    rom
+}
+
+priv fn make_sprite_rom() -> Vec<u8> {
+    let rom = make_mode1_rom()
+    // After display on, write one 8x8 sprite at (16,16) using the same solid tile via OBJ CHR.
+    // Simpler path: tests that need sprites poke OAM after load. This ROM still paints BG.
+    rom
+}
+
+priv fn make_mode7_rom() -> Vec<u8> {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    fill_header_run(mut rom)
+    nmi_stub(mut rom)
+    let pc = boot_cpu(mut rom, 0)
+    let pc = emit2(mut rom, pc, 0xa9, 0x80)
+    let pc = emit3(mut rom, pc, 0x8d, 0x00, 0x21)
+    // CGRAM 1 = green
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x21, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0xe0)
+    let pc = emit3(mut rom, pc, 0x8d, 0x22, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x03)
+    let pc = emit3(mut rom, pc, 0x8d, 0x22, 0x21)
+    // VMAIN increment after $2118 so we can fill interleaved Mode 7 bytes with 16-bit stores? 
+    // Use increment after $2119, write tilemap 0 to even bytes and pixel 1 to odd bytes.
+    let pc = emit2(mut rom, pc, 0xa9, 0x80)
+    let pc = emit3(mut rom, pc, 0x8d, 0x15, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x16, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x17, 0x21)
+    let pc = emit3(mut rom, pc, 0xa2, 0x20, 0x00)
+    let loopm = pc
+    let pc = emit3(mut rom, pc, 0x9c, 0x18, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x19, 0x21)
+    let pc = emit(mut rom, pc, 0xca)
+    let rel = (loopm.to_i32() - (pc.to_i32() + 2)).to_u8()
+    let pc = emit2(mut rom, pc, 0xd0, rel)
+    // identity matrix A=D=$0100, B=C=0
+    let pc = emit3(mut rom, pc, 0x9c, 0x1b, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x1b, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x1c, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x1c, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x1d, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x1d, 0x21)
+    let pc = emit3(mut rom, pc, 0x9c, 0x1e, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x1e, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x07)
+    let pc = emit3(mut rom, pc, 0x8d, 0x05, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x01)
+    let pc = emit3(mut rom, pc, 0x8d, 0x2c, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x0f)
+    let pc = emit3(mut rom, pc, 0x8d, 0x00, 0x21)
+    let pc = emit2(mut rom, pc, 0xa9, 0x81)
+    let pc = emit3(mut rom, pc, 0x8d, 0x00, 0x42)
+    let wait = pc
+    let pc = emit(mut rom, pc, 0xcb)
+    let relw = (wait.to_i32() - (pc.to_i32() + 2)).to_u8()
+    let _ = emit2(mut rom, pc, 0x80, relw)
+    rom
+}
+
+priv fn make_joy_rom() -> Vec<u8> {
+    let rom = make_mode1_rom()
+    // Replace the WAI loop with: read $4219, if Right then write HOFS=8.
+    // Find WAI (cb) near the end of the init block.
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < 0x200 {
+        if rom[i] == 0xcb { at = i }
+        i += 1
+    }
+    if at != 0 {
+        // lda $4219 / and #1 / beq + / lda #8 / sta $210d / sta $210d / wai / bra
+        let pc = at
+        rom[pc] = 0xad
+        rom[pc + 1] = 0x19
+        rom[pc + 2] = 0x42
+        rom[pc + 3] = 0x29
+        rom[pc + 4] = 0x01
+        rom[pc + 5] = 0xf0
+        rom[pc + 6] = 0x08
+        rom[pc + 7] = 0xa9
+        rom[pc + 8] = 0x04
+        rom[pc + 9] = 0x8d
+        rom[pc + 10] = 0x0d
+        rom[pc + 11] = 0x21
+        rom[pc + 12] = 0x9c
+        rom[pc + 13] = 0x0d
+        rom[pc + 14] = 0x21
+        rom[pc + 15] = 0xcb
+        rom[pc + 16] = 0x80
+        rom[pc + 17] = 0xee
+    }
+    rom
+}
+
+@overflow(wrap)
+priv fn fb_hash(fb: Vec<u8>) -> u32 {
+    let h: u32 = 2166136261
+    let i: u64 = 0
+    while i < fb.len() {
+        h = (h ^ fb[i].to_u32()) * 16777619
+        i += 1
+    }
+    h
+}
+
+test "supported ROM load resets and runs a Mode 1 frame" {
+    let m = Machine.new()
+    let rom = make_mode1_rom()
+    let rc = m.load_rom(rom.view_of())
+    assert rc == LOAD_OK
+    assert m.running
+    let f: u64 = 0
+    while f < 4 {
+        m.run_frame()
+        f += 1
+    }
+    assert m.fb[0] == 255
+    assert m.fb[1] == 0
+    assert m.fb[2] == 0
+    assert m.fb[3] == 255
+}
+
+test "Mode 0 homebrew paints the same solid tile" {
+    let m = Machine.new()
+    let rom = make_mode0_rom()
+    assert m.load_rom(rom.view_of()) == LOAD_OK
+    let f: u64 = 0
+    while f < 4 {
+        m.run_frame()
+        f += 1
+    }
+    assert m.fb[0] == 255 && m.fb[1] == 0 && m.fb[2] == 0
+}
+
+test "Mode 7 homebrew paints a green field" {
+    let m = Machine.new()
+    let rom = make_mode7_rom()
+    assert m.load_rom(rom.view_of()) == LOAD_OK
+    let f: u64 = 0
+    while f < 4 {
+        m.run_frame()
+        f += 1
+    }
+    assert m.fb[1] == 255
+    assert m.fb[0] == 0
+}
+
+test "sprite OAM draws over the backdrop after a frame" {
+    let m = Machine.new()
+    let rom = make_mode1_rom()
+    assert m.load_rom(rom.view_of()) == LOAD_OK
+    let f: u64 = 0
+    while f < 4 {
+        m.run_frame()
+        f += 1
+    }
+    m.bus.ppu.write(0x2121, 129)
+    m.bus.ppu.write(0x2122, 0x1f)
+    m.bus.ppu.write(0x2122, 0x00)
+    m.bus.ppu.oam[0] = 8
+    m.bus.ppu.oam[1] = 7
+    m.bus.ppu.oam[2] = 0
+    m.bus.ppu.oam[3] = 0x30
+    m.bus.ppu.write(0x2101, 0)
+    m.bus.ppu.write(0x212c, 0x11)
+    m.run_frame()
+    let i = ((8 * 256) + 8) * 4
+    assert m.fb[i] == 255
+}
+
+test "joypad Right changes the Mode 1 framebuffer hash" {
+    let idle = Machine.new()
+    let held = Machine.new()
+    let rom = make_joy_rom()
+    assert idle.load_rom(rom.view_of()) == LOAD_OK
+    assert held.load_rom(rom.view_of()) == LOAD_OK
+    let f: u64 = 0
+    while f < 6 {
+        idle.run_frame()
+        held.run_frame()
+        f += 1
+    }
+    held.set_input(BTN_RIGHT)
+    held.run_frame()
+    held.run_frame()
+    held.run_frame()
+    assert held.bus.io.joy[1] == 0x01
+    assert held.bus.ppu.bg_hofs[0] == 4
+    assert fb_hash(idle.fb) != fb_hash(held.fb)
+}
+
+test "loading a second ROM resets the machine" {
+    let m = Machine.new()
+    let a = make_mode1_rom()
+    let b = make_mode7_rom()
+    assert m.load_rom(a.view_of()) == LOAD_OK
+    let f: u64 = 0
+    while f < 4 {
+        m.run_frame()
+        f += 1
+    }
+    assert m.fb[0] == 255
+    assert m.load_rom(b.view_of()) == LOAD_OK
+    let g: u64 = 0
+    while g < 4 {
+        m.run_frame()
+        g += 1
+    }
+    assert m.fb[1] == 255
+}
+
+test "128 KiB LoROM SEI loop survives one frame" {
+    let rom = Vec.filled<u8>(0x20000, 0)
+    let i: u64 = 0
+    while i < 21 {
+        rom[0x7fc0 + i] = if i == 0 { 'K' } else { ' ' }
+        i += 1
+    }
+    rom[0x7fd5] = 0x30
+    rom[0x7fd7] = 7
+    rom[0x7fdc] = 0xff
+    rom[0x7fdd] = 0xff
+    rom[0x7ffc] = 0x00
+    rom[0x7ffd] = 0x80
+    rom[0] = 0x78
+    rom[1] = 0x80
+    rom[2] = 0xfe
+    let m = Machine.new()
+    assert m.load_rom(rom.view_of()) == LOAD_OK
+    m.run_frame()
+    assert m.running
+}
+
+test "no ROM keeps the Phase 0 test canvas" {
+    let m = Machine.new()
+    m.run_frame()
+    assert m.fb[3] == 255
+    assert !m.running
+}

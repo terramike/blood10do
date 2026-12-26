@@ -1,0 +1,140 @@
+namespace blood10do
+
+test "hardware multiply writes the 16-bit product" {
+    let b = Bus.snes()
+    b.write(0x004202, 7)
+    b.write(0x004203, 9)
+    assert b.read(0x004216) == 63
+    assert b.read(0x004217) == 0
+}
+
+test "hardware divide writes quotient and remainder" {
+    let b = Bus.snes()
+    b.write(0x004204, 100)
+    b.write(0x004205, 0)
+    b.write(0x004206, 9)
+    assert b.read(0x004214) == 11
+    assert b.read(0x004215) == 0
+    assert b.read(0x004216) == 1
+    assert b.read(0x004217) == 0
+}
+
+test "divide by zero yields FFFF and the dividend" {
+    let b = Bus.snes()
+    b.write(0x004204, 0x34)
+    b.write(0x004205, 0x12)
+    b.write(0x004206, 0)
+    assert b.read(0x004214) == 0xff
+    assert b.read(0x004215) == 0xff
+    assert b.read(0x004216) == 0x34
+    assert b.read(0x004217) == 0x12
+}
+
+test "CGRAM address wraps after 256 color writes" {
+    let p = Ppu.new()
+    p.write(0x2121, 0xff)
+    p.write(0x2122, 0x11)
+    p.write(0x2122, 0x22)
+    p.write(0x2121, 0)
+    assert p.read(0x213b) == 0
+    p.write(0x2121, 0xff)
+    assert p.read(0x213b) == 0x11
+}
+
+test "DMA mode 0 copies WRAM bytes into CGRAM" {
+    let b = Bus.snes()
+    b.write(0x7e0000, 0x1f)
+    b.write(0x7e0001, 0x00)
+    b.write(0x7e0002, 0xe0)
+    b.write(0x7e0003, 0x03)
+    b.write(0x002121, 0)
+    b.write(0x004300, 0x00)
+    b.write(0x004301, 0x22)
+    b.write(0x004302, 0x00)
+    b.write(0x004303, 0x00)
+    b.write(0x004304, 0x7e)
+    b.write(0x004305, 4)
+    b.write(0x004306, 0)
+    b.write(0x00420b, 1)
+    b.write(0x002121, 0)
+    assert b.read(0x00213b) == 0x1f
+    assert b.read(0x00213b) == 0x00
+    assert b.read(0x00213b) == 0xe0
+    assert b.read(0x00213b) == 0x03
+    assert b.read(0x004305) == 0
+    assert b.read(0x004306) == 0
+}
+
+test "DMA mode 1 writes VRAM low then high" {
+    let b = Bus.snes()
+    b.write(0x7e0010, 0x11)
+    b.write(0x7e0011, 0x22)
+    b.ppu.write(0x2115, 0x80)
+    b.write(0x004300, 0x01)
+    b.write(0x004301, 0x18)
+    b.write(0x004302, 0x10)
+    b.write(0x004303, 0x00)
+    b.write(0x004304, 0x7e)
+    b.write(0x004305, 2)
+    b.write(0x004306, 0)
+    b.write(0x002116, 0)
+    b.write(0x002117, 0)
+    b.write(0x00420b, 1)
+    assert b.ppu.vram[0] == 0x11
+    assert b.ppu.vram[1] == 0x22
+}
+
+test "HDMA direct table writes one byte on the first transfer" {
+    let b = Bus.snes()
+    b.write(0x7e0100, 0x01)
+    b.write(0x7e0101, 0x0f)
+    b.write(0x7e0102, 0x00)
+    b.write(0x004300, 0x00)
+    b.write(0x004301, 0x00)
+    b.write(0x004302, 0x00)
+    b.write(0x004303, 0x01)
+    b.write(0x004304, 0x7e)
+    b.dma.hdmaen = 1
+    b.hdma_init()
+    b.hdma_scanline()
+    assert b.ppu.inidisp == 0x0f
+}
+
+test "APU IPL stub presents AA BB and echoes a CC kick" {
+    let b = Bus.snes()
+    b.io.reset()
+    assert b.read(0x002140) == 0xaa
+    assert b.read(0x002141) == 0xbb
+    b.write(0x002140, 0xcc)
+    assert b.read(0x002140) == 0xcc
+    b.write(0x002140, 0x00)
+    assert b.read(0x002140) == 0x00
+}
+
+test "auto-joypad packs host Right into JOY1" {
+    let b = Bus.snes()
+    b.io.set_input(BTN_RIGHT | BTN_A)
+    b.io.auto_read()
+    assert b.read(0x004219) == 0x01
+    assert b.read(0x004218) == 0x80
+}
+
+test "manual joypad strobe shifts B first" {
+    let b = Bus.snes()
+    b.io.set_input(BTN_B)
+    b.write(0x004016, 1)
+    b.write(0x004016, 0)
+    assert (b.read(0x004016) & 1) == 1
+    assert (b.read(0x004016) & 1) == 0
+}
+
+test "RDNMI sets at vblank and clears on read" {
+    let io = Io.new()
+    io.reset()
+    io.nmi_enable = true
+    io.begin_vblank()
+    assert io.nmi_wanted()
+    let v = io.read(0x4210, 0)
+    assert (v & 0x80) != 0
+    assert !io.nmi_wanted()
+}
