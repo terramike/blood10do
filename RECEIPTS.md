@@ -356,4 +356,119 @@ The canvas then showed static red and black vertical stripes, 4 pixels wide, mat
 - A physical gamepad.
 - GitHub Pages or a SanguineOS embed.
 
+# blood10do Phase 3 receipts
+
+Date: 2026-12-26. VM: Linux x86_64.
+
+Blood 0.0.23 was installed from `blood-0.0.23-linux-x86_64.tar.gz`. `sha256sum -c` reported `OK` against the pinned archive hash `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`. `SHA256SUMS.txt` hashed to `94ebc7de3960f5c4b0279d58216e9520788a4a682a566a12838d08e8ea55ffbb`. `lld-18` was installed with apt, and `wasm-ld` was linked to `wasm-ld-18`.
+
+`SingleStepTests/spc700` was checked out at commit `67d15f492b2740964abd4efd1229e0ec9c342228`. The repository is MIT licensed. The JSON corpus is not in this git tree. The pinned checkout contained 256 opcode files under `v1/`.
+
+No build output below is invented. Every block is a command that ran on this VM.
+
+## Toolchain
+
+```
+blood --version
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+
+wasm-ld --version
+Ubuntu LLD 18.1.3
+```
+
+## Blood check, test, lint
+
+```
+blood check core
+ok: check
+
+blood check web
+ok: check
+
+blood check sst
+ok: check
+
+blood test core
+ok listed=0 picked=65 executed=0 passed=65 failed=0 skipped=0 refused=0 cached=65
+
+blood lint core web sst
+ok: 0 lint findings
+```
+
+The 65 core tests are the Phase 2 set plus SPC700 opcode/flag/direct-page/stack/MUL/DIV/DAA/bit/TCALL/SLEEP tests, timer 2, the IPL `$AA`/`$BB`/`$CC` upload and execute path, live CPU/SPC700 port handshake, S-DSP BRR decode, ADSR, GAIN, echo FIR, and SRAM dirty/load persistence.
+
+## Wasm build
+
+```
+./tools/build.sh
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+ok: check
+ok: check
+ok: built blood10do.web -> build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+wrote host/blood10do.wasm (168741 bytes)
+
+python3 tools/check_wasm_imports.py build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+
+wc -c build/blood10do.wasm
+168741 build/blood10do.wasm
+
+node --check host/main.js
+# exit 0, no output
+
+node --check host/audio-worklet.js
+# exit 0, no output
+```
+
+## Node ABI, audio, and SRAM smoke
+
+```
+node tools/smoke.mjs
+{"imports":0,"framebuffer_len":229376,"audio_len":2136,"sram_len":2048,"first_pixel":[0,0,2,255],"audio_nonzero":95870,"audio_peak":14007,"sram_roundtrip":90}
+```
+
+The smoke still loads a four-byte dummy first, then a synthetic LoROM that uploads an SPC700/DSP tone program over `$2140-$2143`. After 90 frames the audio buffer held 95870 non-zero i16 samples and a peak of 14007. A second synthetic LoROM wrote `$5A` to SRAM; `snes_load_sram` restored that byte after a zero fill. `90` is `$5A`.
+
+## SingleStepTests/spc700
+
+```
+blood build sst --emit cdylib -o build/libblood10do_sst.so
+ok: built blood10do.sst -> build/libblood10do_sst.so
+
+python3 tools/run_spc700_tests.py
+summary: files=256 file_fail=0 vectors_passed=256000 vectors_failed=0 pin=67d15f492b2740964abd4efd1229e0ec9c342228
+```
+
+That is every vector in all 256 opcode files, 1000 vectors each. Register and RAM results are the verified instruction evidence. Cycle traces were not compared.
+
+## Browser pass
+
+A local `python3 -m http.server --directory host 8080` served the page. Headless Chrome loaded `http://127.0.0.1:8080/`. Requests stayed on that origin:
+
+- `http://127.0.0.1:8080/`
+- `http://127.0.0.1:8080/style.css`
+- `http://127.0.0.1:8080/main.js`
+- `http://127.0.0.1:8080/blood10do.wasm`
+- `http://127.0.0.1:8080/favicon.svg`
+
+Off-origin requests: none. Console exceptions: 0. `AudioContext.audioWorklet.addModule("audio-worklet.js")` registered `blood10do-audio` and the context reached `running`. Loading `/tmp/phase3-sram.sfc` produced the Phase 3 status line. Loading `/tmp/phase3.srm` reported `Loaded local .srm into cartridge SRAM.` Save `.srm` is a client-side download.
+
+## Boundary
+
+Compiler-enforced: `caps: []` on `core`, `web`, and `sst`; effect checks; overflow traps unless `@overflow(wrap)` is marked.
+
+Browser-enforced: wasm sandbox with zero imports, CSP, same-origin ROM/`.srm` file reads, IndexedDB on this origin, AudioWorklet from this origin.
+
+Discipline-only: clean-room authorship, no copyrighted ROMs or SST JSON in git, honest accuracy claims, explicit `caps: []`, no deploy without Mike's OK.
+
+## What this does not verify
+
+- Cycle-accurate SPC700, DSP, PPU, or CPU timing.
+- The DSP 32-cycle hardware pipeline, KON delay quirks, or TEST-register side effects beyond the documented RAM-write and timer gates.
+- A LakeSnes oracle compare.
+- Commercial game audio or a human listening session.
+- Modes 5 and 6 at 512-pixel width.
+- GitHub Pages or a SanguineOS embed.
+
 

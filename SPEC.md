@@ -1,6 +1,6 @@
 # blood10do specification
 
-Status: Phase 1. Date: 2026-12-26. Toolchain pin: Blood 0.0.23.
+Status: Phase 3. Date: 2026-12-26. Toolchain pin: Blood 0.0.23.
 
 blood10do is a SNES emulator written in Blood and shipped as a static browser page. The core is clean-room. LakeSnes is a behavioral oracle only. No LakeSnes source, and no other emulator source, enters this tree.
 
@@ -22,7 +22,7 @@ blood build web --emit cdylib --target wasm32-unknown-unknown -o build/blood10do
 
 The built module must list zero host imports. `tools/check_wasm_imports.py` reads the wasm import section and exits non-zero if any import is present. The browser host instantiates the module with an empty import object.
 
-The page is static files: `host/index.html`, `host/main.js`, `host/style.css`, and the built `blood10do.wasm`. The host makes no third-party network requests.
+The page is static files: `host/index.html`, `host/main.js`, `host/audio-worklet.js`, `host/style.css`, and the built `blood10do.wasm`. The host makes no third-party network requests.
 
 ## Clean-room architecture
 
@@ -47,7 +47,11 @@ The wasm module exports memory plus these functions:
 | `snes_audio_len` | Audio buffer length in bytes. Phase 0 is a silent interleaved stereo i16 block. |
 | `snes_set_input` | Set the host input bitmask for the next frame. |
 | `snes_sram_ptr` | Byte offset of the SRAM buffer. |
-| `snes_sram_len` | SRAM length in bytes. Phase 0 length is 2048. |
+| `snes_sram_len` | SRAM length in bytes. Zero when the loaded cartridge has no SRAM. |
+| `snes_sram_dirty` | 1 when cartridge SRAM was written since the last clear or load. |
+| `snes_sram_clear_dirty` | Clear the SRAM dirty flag after the host persists it. |
+| `snes_load_sram` | Copy a raw `.srm` image into cartridge SRAM. |
+| `snes_cart_checksum` | Cartridge header checksum, used with the title as a local save key. |
 
 A `[u8]` argument crosses as `(ptr, len)`. The host allocates that scratch with `blood_alloc` and releases it with `blood_free`. After any call that can grow wasm memory, the host rebuilds typed-array views on `memory.buffer`.
 
@@ -120,7 +124,7 @@ A passing sample is evidence. A passing sample is not a proof of cycle accuracy.
 
 **Phase 2.** Scanline PPU, DMA/HDMA, SNES I/O, NMI/IRQ, and joypad. A supported ROM produces a visible frame. Audio stays silent behind a temporary APU IPL stub until Phase 3. Run selected `undisbeliever/snes-test-roms` images locally.
 
-**Phase 3.** Timing and edge cases. Compare selected traces against LakeSnes as an oracle, without copying LakeSnes code. Add tribunal properties for mapper bounds, framebuffer size, and ABI stability.
+**Phase 3.** Clean-room SPC700, S-DSP, live CPU/APU ports, 32 kHz stereo output, browser AudioWorklet playback, and cartridge SRAM persistence through IndexedDB and raw `.srm` files. Run `SingleStepTests/spc700`. Cycle-accurate DSP pipeline timing and LakeSnes oracle compares remain later work.
 
 **Phase 4.** Static GitHub Pages deploy after Mike's OK. SanguineOS embed later, same wasm bytes, same C-ABI.
 

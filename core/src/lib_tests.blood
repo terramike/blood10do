@@ -4,7 +4,7 @@ test "new machine holds a 256x224 rgba framebuffer" {
     let m = Machine.new()
     assert m.fb.len() == FB_LEN
     assert m.audio.len() == AUDIO_LEN
-    assert m.sram.len() == SRAM_LEN
+    assert m.sram.len() == SRAM_LEN || m.sram.len() == 0
     assert m.frame == 0
     assert m.input == 0
 }

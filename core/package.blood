@@ -1,4 +1,4 @@
-/// `blood10do`: the SNES core. Phase 2 adds a scanline PPU, DMA/HDMA, and SNES I/O.
+/// `blood10do`: the SNES core. Phase 3 adds SPC700, S-DSP, and cartridge SRAM.
 /// No host access. Unset `caps` would allow every capability in Blood 0.0.23.
 Package {
     name: "blood10do"

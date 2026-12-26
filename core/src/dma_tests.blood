@@ -100,15 +100,11 @@ test "HDMA direct table writes one byte on the first transfer" {
     assert b.ppu.inidisp == 0x0f
 }
 
-test "APU IPL stub presents AA BB and echoes a CC kick" {
+test "live SPC700 IPL presents AA BB after boot" {
     let b = Bus.snes()
     b.io.reset()
     assert b.read(0x002140) == 0xaa
     assert b.read(0x002141) == 0xbb
-    b.write(0x002140, 0xcc)
-    assert b.read(0x002140) == 0xcc
-    b.write(0x002140, 0x00)
-    assert b.read(0x002140) == 0x00
 }
 
 test "auto-joypad packs host Right into JOY1" {

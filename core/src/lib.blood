@@ -1,5 +1,5 @@
-/// blood10do core. Phase 2 runs a scanline PPU, DMA/HDMA, and SNES I/O
-/// when a supported cartridge is loaded. With no ROM, the Phase 0 test canvas stays.
+/// blood10do core. Phase 3 runs a scanline PPU, DMA/HDMA, SNES I/O, and a live
+/// SPC700/S-DSP. With no ROM, the Phase 0 test canvas stays.
 namespace blood10do
 
 pub const WIDTH: u64 = 256
@@ -36,6 +36,7 @@ pub struct Machine {
     pub bus: Bus
     pub cpu: Cpu
     pub running: bool
+    pub apu_debt: u64
 }
 
 pub fn Machine.new() -> Machine {
@@ -52,6 +53,7 @@ pub fn Machine.new() -> Machine {
         bus,
         cpu: Cpu.new(),
         running: false,
+        apu_debt: 0,
     }
 }
 
@@ -62,6 +64,7 @@ priv fn Machine.reset_runtime(mut m: Machine) {
     m.cpu = Cpu.new()
     m.cpu.reset(mut m.bus)
     m.bus.io.set_input(m.input)
+    m.apu_debt = 0
     m.running = m.cart.supported
 }
 
@@ -76,7 +79,7 @@ pub fn Machine.load_rom(mut m: Machine, rom: [u8]) -> u32 {
     if m.cart.sram.len() > 0 {
         m.sram = m.cart.sram.clone()
     } else {
-        m.sram = Vec.filled<u8>(SRAM_LEN, 0)
+        m.sram = []
     }
     m.reset_runtime()
     if m.cart.coprocessor { return LOAD_COPROCESSOR }
@@ -185,7 +188,9 @@ priv fn Machine.run_cpu_line(mut m: Machine, v: u16) {
     m.bus.ppu.set_counters(h, v)
     while (m.cpu.cycles - start) < CYCLES_PER_LINE {
         m.sync_irq()
+        let before = m.cpu.cycles
         m.cpu.step(mut m.bus)
+        m.step_apu(m.cpu.cycles - before)
         h = h + 1
         if h == 274 { m.bus.io.hblank = true }
         m.bus.ppu.set_counters(h, v)
@@ -228,6 +233,17 @@ priv fn Machine.run_snes_frame(mut m: Machine) {
     if m.cart.sram.len() > 0 {
         m.sram = m.bus.cart.sram.clone()
         m.cart.sram = m.bus.cart.sram.clone()
+        m.cart.sram_dirty = m.bus.cart.sram_dirty
+    }
+    m.audio = m.bus.apu.frame_audio.clone()
+}
+
+@overflow(wrap)
+priv fn Machine.step_apu(mut m: Machine, cpu_delta: u64) {
+    m.apu_debt = m.apu_debt + cpu_delta * SPC_CYCLES_PER_FRAME
+    while m.apu_debt >= CPU_CYCLES_PER_FRAME {
+        m.bus.apu.step()
+        m.apu_debt = m.apu_debt - CPU_CYCLES_PER_FRAME
     }
 }
 
@@ -235,9 +251,30 @@ priv fn Machine.run_snes_frame(mut m: Machine) {
 /// real PPU framebuffer. Otherwise the Phase 0 test canvas is painted.
 pub fn Machine.run_frame(mut m: Machine) {
     if m.running {
+        m.bus.apu.begin_frame()
         m.run_snes_frame()
     } else {
         m.paint_test()
+        m.audio = Vec.filled<u8>(AUDIO_LEN, 0)
     }
     m.frame = wrap_add_u64(m.frame, 1)
+}
+
+pub fn Machine.load_sram(mut m: Machine, data: [u8]) -> u32 {
+    if m.cart.sram.len() == 0 { return 1 }
+    m.cart.load_sram(data)
+    m.bus.cart.load_sram(data)
+    m.sram = m.cart.sram.clone()
+    m.cart.sram_dirty = false
+    m.bus.cart.sram_dirty = false
+    0
+}
+
+pub fn Machine.sram_dirty(m: Machine) -> bool {
+    m.cart.sram_dirty || m.bus.cart.sram_dirty
+}
+
+pub fn Machine.clear_sram_dirty(mut m: Machine) {
+    m.cart.sram_dirty = false
+    m.bus.cart.sram_dirty = false
 }

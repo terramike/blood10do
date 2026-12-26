@@ -1,0 +1,999 @@
+/// Clean-room Sony S-DSP.
+/// Sources: SNESdev S-DSP registers; Anomie S-DSP Doc (BRR, Gaussian table,
+/// ADSR/GAIN, echo FIR, noise LFSR). No emulator source was copied.
+namespace blood10do
+
+pub const ENV_ATTACK: u8 = 0
+pub const ENV_DECAY: u8 = 1
+pub const ENV_SUSTAIN: u8 = 2
+pub const ENV_RELEASE: u8 = 3
+
+pub struct Voice {
+    pub buf: Vec<i16>
+    pub buf_pos: u8
+    pub brr_addr: u16
+    pub brr_nibble: u8
+    pub header: u8
+    pub interp: u16
+    pub env: i32
+    pub env_mode: u8
+    pub kon_delay: u8
+    pub p1: i16
+    pub p2: i16
+    pub out: i16
+    pub loop_addr: u16
+    pub ended: bool
+}
+
+pub struct Dsp {
+    pub regs: Vec<u8>
+    pub voices: Vec<Voice>
+    pub kon_latch: u8
+    pub counter: u16
+    pub noise: i16
+    pub echo_idx: u16
+    pub echo_len: u16
+    pub echo_hist_l: Vec<i16>
+    pub echo_hist_r: Vec<i16>
+    pub echo_hist_pos: u8
+    pub last_l: i16
+    pub last_r: i16
+    pub even_sample: bool
+}
+
+pub fn Voice.new() -> Voice {
+    Voice {
+        buf: Vec.filled<i16>(12, 0),
+        buf_pos: 0,
+        brr_addr: 0,
+        brr_nibble: 0,
+        header: 0,
+        interp: 0,
+        env: 0,
+        env_mode: ENV_RELEASE,
+        kon_delay: 0,
+        p1: 0,
+        p2: 0,
+        out: 0,
+        loop_addr: 0,
+        ended: false,
+    }
+}
+
+pub fn Dsp.new() -> Dsp {
+    let voices: Vec<Voice> = [
+        Voice.new(), Voice.new(), Voice.new(), Voice.new(),
+        Voice.new(), Voice.new(), Voice.new(), Voice.new(),
+    ]
+    let regs = Vec.filled<u8>(128, 0)
+    regs[0x6c] = 0xe0
+    Dsp {
+        regs,
+        voices,
+        kon_latch: 0,
+        counter: 0,
+        noise: 0x4000,
+        echo_idx: 0,
+        echo_len: 1,
+        echo_hist_l: Vec.filled<i16>(8, 0),
+        echo_hist_r: Vec.filled<i16>(8, 0),
+        echo_hist_pos: 0,
+        last_l: 0,
+        last_r: 0,
+        even_sample: true,
+    }
+}
+
+pub fn Dsp.read(d: Dsp, addr: u8) -> u8 {
+    d.regs[(addr & 0x7f).to_u64()]
+}
+
+pub fn Dsp.write(mut d: Dsp, addr: u8, val: u8) {
+    let a = addr & 0x7f
+    d.regs[a.to_u64()] = val
+    if a == 0x4c {
+        d.kon_latch = d.kon_latch | val
+    }
+    if a == 0x7c {
+        d.regs[0x7c] = 0
+    }
+}
+
+priv fn gauss(i: u64) -> i32 {
+    match i {
+        0 => 0,
+        1 => 0,
+        2 => 0,
+        3 => 0,
+        4 => 0,
+        5 => 0,
+        6 => 0,
+        7 => 0,
+        8 => 0,
+        9 => 0,
+        10 => 0,
+        11 => 0,
+        12 => 0,
+        13 => 0,
+        14 => 0,
+        15 => 0,
+        16 => 1,
+        17 => 1,
+        18 => 1,
+        19 => 1,
+        20 => 1,
+        21 => 1,
+        22 => 1,
+        23 => 1,
+        24 => 1,
+        25 => 1,
+        26 => 1,
+        27 => 2,
+        28 => 2,
+        29 => 2,
+        30 => 2,
+        31 => 2,
+        32 => 2,
+        33 => 2,
+        34 => 3,
+        35 => 3,
+        36 => 3,
+        37 => 3,
+        38 => 3,
+        39 => 4,
+        40 => 4,
+        41 => 4,
+        42 => 4,
+        43 => 4,
+        44 => 5,
+        45 => 5,
+        46 => 5,
+        47 => 5,
+        48 => 6,
+        49 => 6,
+        50 => 6,
+        51 => 6,
+        52 => 7,
+        53 => 7,
+        54 => 7,
+        55 => 8,
+        56 => 8,
+        57 => 8,
+        58 => 9,
+        59 => 9,
+        60 => 9,
+        61 => 10,
+        62 => 10,
+        63 => 10,
+        64 => 11,
+        65 => 11,
+        66 => 11,
+        67 => 12,
+        68 => 12,
+        69 => 13,
+        70 => 13,
+        71 => 14,
+        72 => 14,
+        73 => 15,
+        74 => 15,
+        75 => 15,
+        76 => 16,
+        77 => 16,
+        78 => 17,
+        79 => 17,
+        80 => 18,
+        81 => 19,
+        82 => 19,
+        83 => 20,
+        84 => 20,
+        85 => 21,
+        86 => 21,
+        87 => 22,
+        88 => 23,
+        89 => 23,
+        90 => 24,
+        91 => 24,
+        92 => 25,
+        93 => 26,
+        94 => 27,
+        95 => 27,
+        96 => 28,
+        97 => 29,
+        98 => 29,
+        99 => 30,
+        100 => 31,
+        101 => 32,
+        102 => 32,
+        103 => 33,
+        104 => 34,
+        105 => 35,
+        106 => 36,
+        107 => 36,
+        108 => 37,
+        109 => 38,
+        110 => 39,
+        111 => 40,
+        112 => 41,
+        113 => 42,
+        114 => 43,
+        115 => 44,
+        116 => 45,
+        117 => 46,
+        118 => 47,
+        119 => 48,
+        120 => 49,
+        121 => 50,
+        122 => 51,
+        123 => 52,
+        124 => 53,
+        125 => 54,
+        126 => 55,
+        127 => 56,
+        128 => 58,
+        129 => 59,
+        130 => 60,
+        131 => 61,
+        132 => 62,
+        133 => 64,
+        134 => 65,
+        135 => 66,
+        136 => 67,
+        137 => 69,
+        138 => 70,
+        139 => 71,
+        140 => 73,
+        141 => 74,
+        142 => 76,
+        143 => 77,
+        144 => 78,
+        145 => 80,
+        146 => 81,
+        147 => 83,
+        148 => 84,
+        149 => 86,
+        150 => 87,
+        151 => 89,
+        152 => 90,
+        153 => 92,
+        154 => 94,
+        155 => 95,
+        156 => 97,
+        157 => 99,
+        158 => 100,
+        159 => 102,
+        160 => 104,
+        161 => 106,
+        162 => 107,
+        163 => 109,
+        164 => 111,
+        165 => 113,
+        166 => 115,
+        167 => 117,
+        168 => 118,
+        169 => 120,
+        170 => 122,
+        171 => 124,
+        172 => 126,
+        173 => 128,
+        174 => 130,
+        175 => 132,
+        176 => 134,
+        177 => 137,
+        178 => 139,
+        179 => 141,
+        180 => 143,
+        181 => 145,
+        182 => 147,
+        183 => 150,
+        184 => 152,
+        185 => 154,
+        186 => 156,
+        187 => 159,
+        188 => 161,
+        189 => 163,
+        190 => 166,
+        191 => 168,
+        192 => 171,
+        193 => 173,
+        194 => 175,
+        195 => 178,
+        196 => 180,
+        197 => 183,
+        198 => 186,
+        199 => 188,
+        200 => 191,
+        201 => 193,
+        202 => 196,
+        203 => 199,
+        204 => 201,
+        205 => 204,
+        206 => 207,
+        207 => 210,
+        208 => 212,
+        209 => 215,
+        210 => 218,
+        211 => 221,
+        212 => 224,
+        213 => 227,
+        214 => 230,
+        215 => 233,
+        216 => 236,
+        217 => 239,
+        218 => 242,
+        219 => 245,
+        220 => 248,
+        221 => 251,
+        222 => 254,
+        223 => 257,
+        224 => 260,
+        225 => 263,
+        226 => 267,
+        227 => 270,
+        228 => 273,
+        229 => 276,
+        230 => 280,
+        231 => 283,
+        232 => 286,
+        233 => 290,
+        234 => 293,
+        235 => 297,
+        236 => 300,
+        237 => 304,
+        238 => 307,
+        239 => 311,
+        240 => 314,
+        241 => 318,
+        242 => 321,
+        243 => 325,
+        244 => 328,
+        245 => 332,
+        246 => 336,
+        247 => 339,
+        248 => 343,
+        249 => 347,
+        250 => 351,
+        251 => 354,
+        252 => 358,
+        253 => 362,
+        254 => 366,
+        255 => 370,
+        256 => 374,
+        257 => 378,
+        258 => 381,
+        259 => 385,
+        260 => 389,
+        261 => 393,
+        262 => 397,
+        263 => 401,
+        264 => 405,
+        265 => 410,
+        266 => 414,
+        267 => 418,
+        268 => 422,
+        269 => 426,
+        270 => 430,
+        271 => 434,
+        272 => 439,
+        273 => 443,
+        274 => 447,
+        275 => 451,
+        276 => 456,
+        277 => 460,
+        278 => 464,
+        279 => 469,
+        280 => 473,
+        281 => 477,
+        282 => 482,
+        283 => 486,
+        284 => 491,
+        285 => 495,
+        286 => 499,
+        287 => 504,
+        288 => 508,
+        289 => 513,
+        290 => 517,
+        291 => 522,
+        292 => 527,
+        293 => 531,
+        294 => 536,
+        295 => 540,
+        296 => 545,
+        297 => 550,
+        298 => 554,
+        299 => 559,
+        300 => 563,
+        301 => 568,
+        302 => 573,
+        303 => 577,
+        304 => 582,
+        305 => 587,
+        306 => 592,
+        307 => 596,
+        308 => 601,
+        309 => 606,
+        310 => 611,
+        311 => 615,
+        312 => 620,
+        313 => 625,
+        314 => 630,
+        315 => 635,
+        316 => 640,
+        317 => 644,
+        318 => 649,
+        319 => 654,
+        320 => 659,
+        321 => 664,
+        322 => 669,
+        323 => 674,
+        324 => 678,
+        325 => 683,
+        326 => 688,
+        327 => 693,
+        328 => 698,
+        329 => 703,
+        330 => 708,
+        331 => 713,
+        332 => 718,
+        333 => 723,
+        334 => 728,
+        335 => 732,
+        336 => 737,
+        337 => 742,
+        338 => 747,
+        339 => 752,
+        340 => 757,
+        341 => 762,
+        342 => 767,
+        343 => 772,
+        344 => 777,
+        345 => 782,
+        346 => 787,
+        347 => 792,
+        348 => 797,
+        349 => 802,
+        350 => 806,
+        351 => 811,
+        352 => 816,
+        353 => 821,
+        354 => 826,
+        355 => 831,
+        356 => 836,
+        357 => 841,
+        358 => 846,
+        359 => 851,
+        360 => 855,
+        361 => 860,
+        362 => 865,
+        363 => 870,
+        364 => 875,
+        365 => 880,
+        366 => 884,
+        367 => 889,
+        368 => 894,
+        369 => 899,
+        370 => 904,
+        371 => 908,
+        372 => 913,
+        373 => 918,
+        374 => 923,
+        375 => 927,
+        376 => 932,
+        377 => 937,
+        378 => 941,
+        379 => 946,
+        380 => 951,
+        381 => 955,
+        382 => 960,
+        383 => 965,
+        384 => 969,
+        385 => 974,
+        386 => 978,
+        387 => 983,
+        388 => 988,
+        389 => 992,
+        390 => 997,
+        391 => 1001,
+        392 => 1005,
+        393 => 1010,
+        394 => 1014,
+        395 => 1019,
+        396 => 1023,
+        397 => 1027,
+        398 => 1032,
+        399 => 1036,
+        400 => 1040,
+        401 => 1045,
+        402 => 1049,
+        403 => 1053,
+        404 => 1057,
+        405 => 1061,
+        406 => 1066,
+        407 => 1070,
+        408 => 1074,
+        409 => 1078,
+        410 => 1082,
+        411 => 1086,
+        412 => 1090,
+        413 => 1094,
+        414 => 1098,
+        415 => 1102,
+        416 => 1106,
+        417 => 1109,
+        418 => 1113,
+        419 => 1117,
+        420 => 1121,
+        421 => 1125,
+        422 => 1128,
+        423 => 1132,
+        424 => 1136,
+        425 => 1139,
+        426 => 1143,
+        427 => 1146,
+        428 => 1150,
+        429 => 1153,
+        430 => 1157,
+        431 => 1160,
+        432 => 1164,
+        433 => 1167,
+        434 => 1170,
+        435 => 1174,
+        436 => 1177,
+        437 => 1180,
+        438 => 1183,
+        439 => 1186,
+        440 => 1190,
+        441 => 1193,
+        442 => 1196,
+        443 => 1199,
+        444 => 1202,
+        445 => 1205,
+        446 => 1207,
+        447 => 1210,
+        448 => 1213,
+        449 => 1216,
+        450 => 1219,
+        451 => 1221,
+        452 => 1224,
+        453 => 1227,
+        454 => 1229,
+        455 => 1232,
+        456 => 1234,
+        457 => 1237,
+        458 => 1239,
+        459 => 1241,
+        460 => 1244,
+        461 => 1246,
+        462 => 1248,
+        463 => 1251,
+        464 => 1253,
+        465 => 1255,
+        466 => 1257,
+        467 => 1259,
+        468 => 1261,
+        469 => 1263,
+        470 => 1265,
+        471 => 1267,
+        472 => 1269,
+        473 => 1270,
+        474 => 1272,
+        475 => 1274,
+        476 => 1275,
+        477 => 1277,
+        478 => 1279,
+        479 => 1280,
+        480 => 1282,
+        481 => 1283,
+        482 => 1284,
+        483 => 1286,
+        484 => 1287,
+        485 => 1288,
+        486 => 1290,
+        487 => 1291,
+        488 => 1292,
+        489 => 1293,
+        490 => 1294,
+        491 => 1295,
+        492 => 1296,
+        493 => 1297,
+        494 => 1297,
+        495 => 1298,
+        496 => 1299,
+        497 => 1300,
+        498 => 1300,
+        499 => 1301,
+        500 => 1302,
+        501 => 1302,
+        502 => 1303,
+        503 => 1303,
+        504 => 1303,
+        505 => 1304,
+        506 => 1304,
+        507 => 1304,
+        508 => 1304,
+        509 => 1304,
+        510 => 1305,
+        511 => 1305,
+        _ => 0,
+    }
+}
+
+priv fn counter_rate(r: u8) -> u16 {
+    match r {
+        0 => 0, 1 => 2048, 2 => 1536, 3 => 1280, 4 => 1024, 5 => 768,
+        6 => 640, 7 => 512, 8 => 384, 9 => 320, 10 => 256, 11 => 192,
+        12 => 160, 13 => 128, 14 => 96, 15 => 80, 16 => 64, 17 => 48,
+        18 => 40, 19 => 32, 20 => 24, 21 => 20, 22 => 16, 23 => 12,
+        24 => 10, 25 => 8, 26 => 6, 27 => 5, 28 => 4, 29 => 3,
+        30 => 2, 31 => 1, _ => 0,
+    }
+}
+
+priv fn counter_off(r: u8) -> u16 {
+    match r {
+        2 => 1040, 3 => 536, 5 => 1040, 6 => 536, 8 => 1040, 9 => 536,
+        11 => 1040, 12 => 536, 14 => 1040, 15 => 536, 17 => 1040, 18 => 536,
+        20 => 1040, 21 => 536, 23 => 1040, 24 => 536, 26 => 1040, 27 => 536,
+        29 => 1040, _ => 0,
+    }
+}
+
+priv fn Dsp.event(d: Dsp, r: u8) -> bool {
+    if r == 0 { return false }
+    if r == 31 { return true }
+    let rate = counter_rate(r)
+    if rate == 0 { return false }
+    ((d.counter + counter_off(r)) % rate) == 0
+}
+
+priv fn clamp16(v: i32) -> i32 {
+    if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v }
+}
+@overflow(wrap)
+priv fn clamp15(v: i32) -> i32 {
+    let c = clamp16(v)
+    (c >> 1) << 1
+}
+@overflow(wrap)
+priv fn sext8(v: u8) -> i32 {
+    if (v & 0x80) != 0 { v.to_i32() - 256 } else { v.to_i32() }
+}
+
+priv fn aram_u8(aram: Vec<u8>, addr: u16) -> u8 {
+    aram[addr.to_u64()]
+}
+@overflow(wrap)
+priv fn aram_i16(aram: Vec<u8>, addr: u16) -> i16 {
+    let lo = aram[addr.to_u64()].to_u16()
+    let hi = aram[(addr + 1).to_u64()].to_u16()
+    (lo | (hi << 8)).to_i16()
+}
+@overflow(wrap)
+priv fn aram_write_i16(mut aram: Vec<u8>, addr: u16, val: i16) {
+    let u = val.to_u16()
+    aram[addr.to_u64()] = u.to_u8()
+    aram[(addr + 1).to_u64()] = (u >> 8).to_u8()
+}
+
+@overflow(wrap)
+priv fn Dsp.decode_group(mut d: Dsp, vi: u64, mut aram: Vec<u8>) {
+    let addr = d.voices[vi].brr_addr
+    let header = aram_u8(aram, addr)
+    d.voices[vi].header = header
+    let shift = header >> 4
+    let filter = (header >> 2) & 3
+    let n0 = d.voices[vi].brr_nibble
+    let k: u8 = 0
+    while k < 4 {
+        let nib_i = n0 + k
+        let byte = aram_u8(aram, addr + 1 + (nib_i / 2).to_u16())
+        let raw = if (nib_i & 1) == 0 { byte >> 4 } else { byte & 0x0f }
+        let signed = if (raw & 8) != 0 { raw.to_i32() - 16 } else { raw.to_i32() }
+        let rd = if shift <= 12 {
+            (signed << shift.to_i32()) >> 1
+        } else {
+            if signed < 0 { -2048 } else { 0 }
+        }
+        let p1 = d.voices[vi].p1.to_i32()
+        let p2 = d.voices[vi].p2.to_i32()
+        let s = match filter {
+            0 => rd,
+            1 => rd + p1 + ((-p1) >> 4),
+            2 => rd + (p1 << 1) + ((-((p1 << 1) + p1)) >> 5) - p2 + (p2 >> 4),
+            _ => rd + (p1 << 1) + ((-(p1 + (p1 << 2) + (p1 << 3))) >> 6) - p2 + (((p2 << 1) + p2) >> 4),
+        }
+        let clipped = clamp15(clamp16(s))
+        let sample = clipped.to_i16()
+        let pos = (d.voices[vi].buf_pos + k) % 12
+        d.voices[vi].buf[pos.to_u64()] = sample
+        d.voices[vi].p2 = d.voices[vi].p1
+        d.voices[vi].p1 = sample
+        k += 1
+    }
+    d.voices[vi].brr_nibble = n0 + 4
+    if d.voices[vi].brr_nibble >= 16 {
+        d.voices[vi].brr_nibble = 0
+        if (header & 1) != 0 {
+            d.regs[0x7c] = d.regs[0x7c] | (1u8 << vi.to_u8())
+            d.voices[vi].brr_addr = d.voices[vi].loop_addr
+            d.voices[vi].ended = true
+            if (header & 2) == 0 {
+                d.voices[vi].env_mode = ENV_RELEASE
+                d.voices[vi].env = 0
+            }
+        } else {
+            d.voices[vi].brr_addr = addr + 9
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Dsp.interp_voice(d: Dsp, vi: u64) -> i32 {
+    let idx = d.voices[vi].interp
+    let i = (idx >> 12).to_u64()
+    let frac = ((idx >> 4) & 0xff).to_u64()
+    let base = d.voices[vi].buf_pos.to_u64()
+    let s0 = d.voices[vi].buf[(base + i) % 12].to_i32()
+    let s1 = d.voices[vi].buf[(base + i + 1) % 12].to_i32()
+    let s2 = d.voices[vi].buf[(base + i + 2) % 12].to_i32()
+    let s3 = d.voices[vi].buf[(base + i + 3) % 12].to_i32()
+    let o = (gauss(255 - frac) * s0) >> 11
+    let o = o + ((gauss(511 - frac) * s1) >> 11)
+    let o = o + ((gauss(256 + frac) * s2) >> 11)
+    let wrapped = ((o & 0x7fff) ^ 0x4000) - 0x4000
+    let last = wrapped + ((gauss(frac) * s3) >> 11)
+    clamp16(last)
+}
+
+@overflow(wrap)
+priv fn Dsp.load_dir(mut d: Dsp, vi: u64, aram: Vec<u8>) {
+    let dir = d.regs[0x5d].to_u16() << 8
+    let srcn = d.regs[(vi * 16 + 4)].to_u16()
+    let entry = dir + (srcn << 2)
+    let start = aram_u8(aram, entry).to_u16() | (aram_u8(aram, entry + 1).to_u16() << 8)
+    let loopa = aram_u8(aram, entry + 2).to_u16() | (aram_u8(aram, entry + 3).to_u16() << 8)
+    d.voices[vi].brr_addr = start
+    d.voices[vi].loop_addr = loopa
+    d.voices[vi].brr_nibble = 0
+}
+
+@overflow(wrap)
+priv fn Dsp.key_on(mut d: Dsp, vi: u64, aram: Vec<u8>) {
+    d.load_dir(vi, aram)
+    d.voices[vi].buf = Vec.filled<i16>(12, 0)
+    d.voices[vi].buf_pos = 0
+    d.voices[vi].interp = 0
+    d.voices[vi].env = 0
+    d.voices[vi].env_mode = ENV_ATTACK
+    d.voices[vi].kon_delay = 5
+    d.voices[vi].p1 = 0
+    d.voices[vi].p2 = 0
+    d.voices[vi].ended = false
+    d.regs[0x7c] = d.regs[0x7c] & ((1u8 << vi.to_u8()) ^ 0xff)
+}
+
+@overflow(wrap)
+priv fn Dsp.advance_brr(mut d: Dsp, vi: u64, mut aram: Vec<u8>) {
+    let pitch = (d.regs[vi * 16 + 2].to_u16() | ((d.regs[vi * 16 + 3].to_u16() & 0x3f) << 8))
+    let pmon = d.regs[0x2d]
+    let non = d.regs[0x3d]
+    let step0 = pitch.to_u32()
+    let step = if vi > 0 && (pmon & (1u8 << vi.to_u8())) != 0 && (non & (1u8 << vi.to_u8())) == 0 {
+        let prev = d.voices[vi - 1].out.to_i32()
+        let modp = step0.to_i32() + (((prev >> 5) * step0.to_i32()) >> 10)
+        if modp < 0 { 0u32 } else { modp.to_u32() }
+    } else {
+        step0
+    }
+    let next = d.voices[vi].interp.to_u32() + step
+    d.voices[vi].interp = if next > 0x7fff { 0x7fff } else { next.to_u16() }
+    while d.voices[vi].interp >= 0x4000 {
+        d.voices[vi].interp = d.voices[vi].interp - 0x4000
+        d.voices[vi].buf_pos = (d.voices[vi].buf_pos + 4) % 12
+        d.decode_group(vi, mut aram)
+    }
+}
+
+@overflow(wrap)
+priv fn Dsp.update_env(mut d: Dsp, vi: u64) {
+    let adsr1 = d.regs[vi * 16 + 5]
+    let adsr2 = d.regs[vi * 16 + 6]
+    let gain = d.regs[vi * 16 + 7]
+    let mode = d.voices[vi].env_mode
+    if mode == ENV_RELEASE {
+        d.voices[vi].env = d.voices[vi].env - 8
+        if d.voices[vi].env < 0 { d.voices[vi].env = 0 }
+        return
+    }
+    if (adsr1 & 0x80) != 0 {
+        if mode == ENV_ATTACK {
+            let ar = adsr1 & 0x0f
+            if ar == 15 {
+                if d.event(31) { d.voices[vi].env = d.voices[vi].env + 1024 }
+            } else {
+                let r = ar * 2 + 1
+                if d.event(r) { d.voices[vi].env = d.voices[vi].env + 32 }
+            }
+            if d.voices[vi].env >= 0x7ff {
+                d.voices[vi].env = 0x7ff
+                d.voices[vi].env_mode = ENV_DECAY
+            }
+        } else if mode == ENV_DECAY {
+            let dr = ((adsr1 >> 4) & 7) * 2 + 16
+            if d.event(dr) {
+                d.voices[vi].env = d.voices[vi].env - (((d.voices[vi].env - 1) >> 8) + 1)
+            }
+            let sl = (adsr2 >> 5) & 7
+            if ((d.voices[vi].env >> 8) & 7) == sl.to_i32() {
+                d.voices[vi].env_mode = ENV_SUSTAIN
+            }
+        } else {
+            let sr = adsr2 & 0x1f
+            if d.event(sr) {
+                d.voices[vi].env = d.voices[vi].env - (((d.voices[vi].env - 1) >> 8) + 1)
+            }
+        }
+    } else if (gain & 0x80) == 0 {
+        d.voices[vi].env = (gain & 0x7f).to_i32() << 4
+    } else {
+        let r = gain & 0x1f
+        let gm = (gain >> 5) & 3
+        if d.event(r) {
+            if gm == 0 { d.voices[vi].env = d.voices[vi].env - 32 }
+            else if gm == 1 { d.voices[vi].env = d.voices[vi].env - (((d.voices[vi].env - 1) >> 8) + 1) }
+            else if gm == 2 { d.voices[vi].env = d.voices[vi].env + 32 }
+            else {
+                d.voices[vi].env = d.voices[vi].env + if d.voices[vi].env < 0x600 { 32 } else { 8 }
+            }
+        }
+    }
+    if d.voices[vi].env < 0 { d.voices[vi].env = 0 }
+    if d.voices[vi].env > 0x7ff { d.voices[vi].env = 0x7ff }
+}
+
+@overflow(wrap)
+priv fn fir(hist: Vec<i16>, pos: u8, regs: Vec<u8>) -> i32 {
+    let s0 = hist[((pos + 1) % 8).to_u64()].to_i32()
+    let s1 = hist[((pos + 2) % 8).to_u64()].to_i32()
+    let s2 = hist[((pos + 3) % 8).to_u64()].to_i32()
+    let s3 = hist[((pos + 4) % 8).to_u64()].to_i32()
+    let s4 = hist[((pos + 5) % 8).to_u64()].to_i32()
+    let s5 = hist[((pos + 6) % 8).to_u64()].to_i32()
+    let s6 = hist[((pos + 7) % 8).to_u64()].to_i32()
+    let s7 = hist[pos.to_u64()].to_i32()
+    let c0 = sext8(regs[0x0f])
+    let c1 = sext8(regs[0x1f])
+    let c2 = sext8(regs[0x2f])
+    let c3 = sext8(regs[0x3f])
+    let c4 = sext8(regs[0x4f])
+    let c5 = sext8(regs[0x5f])
+    let c6 = sext8(regs[0x6f])
+    let c7 = sext8(regs[0x7f])
+    let acc = (s0 * c0) >> 6
+    let acc = acc + ((s1 * c1) >> 6)
+    let acc = acc + ((s2 * c2) >> 6)
+    let acc = acc + ((s3 * c3) >> 6)
+    let acc = acc + ((s4 * c4) >> 6)
+    let acc = acc + ((s5 * c5) >> 6)
+    let acc = acc + ((s6 * c6) >> 6)
+    let acc16 = clamp16(acc).to_i16().to_i32()
+    let out = clamp16(acc16 + ((s7 * c7) >> 6))
+    (out >> 1) << 1
+}
+
+/// Produce one 32 kHz stereo sample. Returns (left, right) as i16.
+@overflow(wrap)
+pub fn Dsp.sample(mut d: Dsp, mut aram: Vec<u8>) -> (i16, i16) {
+    if d.counter == 0 { d.counter = 0x77ff } else { d.counter = d.counter - 1 }
+    let flg = d.regs[0x6c]
+    let noise_rate = flg & 0x1f
+    if d.event(noise_rate) {
+        let n = d.noise.to_u16()
+        let bit = ((n << 14) ^ (n << 13)) & 0x4000
+        d.noise = ((n >> 1) | bit).to_i16()
+    }
+
+    if d.even_sample {
+        let koff = d.regs[0x5c]
+        let vi: u64 = 0
+        while vi < 8 {
+            let bit = 1u8 << vi.to_u8()
+            if (flg & 0x80) != 0 || (koff & bit) != 0 {
+                d.voices[vi].env_mode = ENV_RELEASE
+                if (flg & 0x80) != 0 { d.voices[vi].env = 0 }
+            }
+            if (d.kon_latch & bit) != 0 {
+                d.key_on(vi, aram)
+            }
+            vi += 1
+        }
+        d.kon_latch = 0
+        d.regs[0x4c] = 0
+    }
+    d.even_sample = !d.even_sample
+
+    let main_l: i32 = 0
+    let main_r: i32 = 0
+    let echo_l: i32 = 0
+    let echo_r: i32 = 0
+    let vi: u64 = 0
+    while vi < 8 {
+        if d.voices[vi].kon_delay > 0 {
+            d.voices[vi].kon_delay = d.voices[vi].kon_delay - 1
+            if d.voices[vi].kon_delay == 2 || d.voices[vi].kon_delay == 1 || d.voices[vi].kon_delay == 0 {
+                if d.voices[vi].kon_delay < 3 {
+                    d.decode_group(vi, mut aram)
+                }
+            }
+            d.voices[vi].out = 0
+            d.regs[vi * 16 + 8] = 0
+            d.regs[vi * 16 + 9] = 0
+        } else {
+            d.advance_brr(vi, mut aram)
+            d.update_env(vi)
+            let raw = if (d.regs[0x3d] & (1u8 << vi.to_u8())) != 0 {
+                d.noise.to_i32()
+            } else {
+                d.interp_voice(vi)
+            }
+            let voiced = (raw * d.voices[vi].env) >> 11
+            d.voices[vi].out = clamp16(voiced).to_i16()
+            d.regs[vi * 16 + 8] = ((d.voices[vi].env >> 4) & 0x7f).to_u8()
+            d.regs[vi * 16 + 9] = (d.voices[vi].out >> 8).to_u8()
+            let vl = sext8(d.regs[vi * 16 + 0])
+            let vr = sext8(d.regs[vi * 16 + 1])
+            let sl = (d.voices[vi].out.to_i32() * vl) >> 7
+            let sr = (d.voices[vi].out.to_i32() * vr) >> 7
+            main_l = clamp16(main_l + sl)
+            main_r = clamp16(main_r + sr)
+            if (d.regs[0x4d] & (1u8 << vi.to_u8())) != 0 {
+                echo_l = clamp16(echo_l + sl)
+                echo_r = clamp16(echo_r + sr)
+            }
+        }
+        vi += 1
+    }
+
+    let esa = d.regs[0x6d].to_u16() << 8
+    let edl = (d.regs[0x7d] & 0x0f).to_u16()
+    d.echo_len = if edl == 0 { 1 } else { edl << 9 }
+    let eoff = esa + (d.echo_idx << 2)
+    let el = aram_i16(aram, eoff) >> 1
+    let er = aram_i16(aram, eoff + 2) >> 1
+    d.echo_hist_l[d.echo_hist_pos.to_u64()] = el
+    d.echo_hist_r[d.echo_hist_pos.to_u64()] = er
+    let fir_l = fir(d.echo_hist_l, d.echo_hist_pos, d.regs)
+    let fir_r = fir(d.echo_hist_r, d.echo_hist_pos, d.regs)
+    d.echo_hist_pos = (d.echo_hist_pos + 1) % 8
+
+    let mv_l = sext8(d.regs[0x0c])
+    let mv_r = sext8(d.regs[0x1c])
+    let ev_l = sext8(d.regs[0x2c])
+    let ev_r = sext8(d.regs[0x3c])
+    let out_l = clamp16(((main_l * mv_l) >> 7) + ((fir_l * ev_l) >> 7))
+    let out_r = clamp16(((main_r * mv_r) >> 7) + ((fir_r * ev_r) >> 7))
+    let muted = (flg & 0x40) != 0
+    d.last_l = if muted { 0 } else { out_l.to_i16() }
+    d.last_r = if muted { 0 } else { out_r.to_i16() }
+
+    if (flg & 0x20) == 0 {
+        let efb = sext8(d.regs[0x0d])
+        let wr_l = clamp16(echo_l + ((fir_l * efb) >> 7))
+        let wr_r = clamp16(echo_r + ((fir_r * efb) >> 7))
+        aram_write_i16(mut aram, eoff, (wr_l.to_i16() << 1))
+        aram_write_i16(mut aram, eoff + 2, (wr_r.to_i16() << 1))
+    }
+    d.echo_idx = d.echo_idx + 1
+    if d.echo_idx >= d.echo_len { d.echo_idx = 0 }
+    (d.last_l, d.last_r)
+}
+
+/// Decode one BRR group in isolation for unit tests.
+pub fn Dsp.test_decode(mut d: Dsp, mut aram: Vec<u8>, addr: u16) -> Vec<i16> {
+    d.voices[0].brr_addr = addr
+    d.voices[0].brr_nibble = 0
+    d.voices[0].p1 = 0
+    d.voices[0].p2 = 0
+    d.voices[0].buf_pos = 0
+    d.decode_group(0, mut aram)
+    d.voices[0].buf.clone()
+}

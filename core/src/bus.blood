@@ -17,6 +17,7 @@ pub struct Bus {
     pub ppu: Ppu
     pub dma: Dma
     pub io: Io
+    pub apu: Apu
 }
 
 pub fn Bus.flat() -> Bus {
@@ -30,11 +31,12 @@ pub fn Bus.flat() -> Bus {
         ppu: Ppu.new(),
         dma: Dma.new(),
         io: Io.new(),
+        apu: Apu.flat_ram(),
     }
 }
 
 pub fn Bus.snes() -> Bus {
-    Bus {
+    let b = Bus {
         kind: BUS_SNES,
         mem: [],
         wram: Vec.filled<u8>(WRAM_LEN, 0),
@@ -44,7 +46,11 @@ pub fn Bus.snes() -> Bus {
         ppu: Ppu.new(),
         dma: Dma.new(),
         io: Io.new(),
+        apu: Apu.new(),
     }
+    b.apu.reset()
+    b.apu.boot_ready()
+    b
 }
 
 @overflow(wrap)
@@ -92,7 +98,11 @@ pub fn Bus.read_b(mut b: Bus, addr: u16) -> u8 {
     if off <= 0x3f {
         b.ppu.read(0x2100 | off)
     } else if off >= 0x40 && off <= 0x7f {
-        b.io.read(0x2100 | off, b.open_bus)
+        if off >= 0x40 && off <= 0x43 {
+            b.apu.cpu_read_port((off - 0x40).to_u64())
+        } else {
+            b.io.read(0x2100 | off, b.open_bus)
+        }
     } else if off == 0x80 {
         b.wram_port_read()
     } else {
@@ -105,7 +115,11 @@ pub fn Bus.write_b(mut b: Bus, addr: u16, val: u8) {
     if off <= 0x3f {
         b.ppu.write(0x2100 | off, val)
     } else if off >= 0x40 && off <= 0x7f {
-        b.io.write(0x2100 | off, val)
+        if off >= 0x40 && off <= 0x43 {
+            b.apu.cpu_write_port((off - 0x40).to_u64(), val)
+        } else {
+            b.io.write(0x2100 | off, val)
+        }
     } else if off == 0x80 {
         b.wram_port_write(val)
     }
@@ -117,6 +131,7 @@ priv fn Bus.io_read(mut b: Bus, off: u32) -> u8 {
     } else if off >= 0x2140 && off <= 0x2183 {
         if off == 0x2180 { b.wram_port_read() }
         else if off >= 0x2181 { b.open_bus }
+        else if off >= 0x2140 && off <= 0x2143 { b.apu.cpu_read_port((off - 0x2140).to_u64()) }
         else { b.io.read(off.to_u16(), b.open_bus) }
     } else if off == 0x4016 || off == 0x4017 {
         b.io.read(off.to_u16(), b.open_bus)
@@ -133,7 +148,11 @@ priv fn Bus.io_write(mut b: Bus, off: u32, val: u8) {
     if off >= 0x2100 && off <= 0x213f {
         b.ppu.write(off.to_u16(), val)
     } else if off >= 0x2140 && off <= 0x217f {
-        b.io.write(off.to_u16(), val)
+        if off >= 0x2140 && off <= 0x2143 {
+            b.apu.cpu_write_port((off - 0x2140).to_u64(), val)
+        } else {
+            b.io.write(off.to_u16(), val)
+        }
     } else if off == 0x2180 {
         b.wram_port_write(val)
     } else if off == 0x2181 {
@@ -243,4 +262,7 @@ pub fn Bus.reset_snes(mut b: Bus) {
     b.io = Io.new()
     b.io.reset()
     b.io.input = input
+    b.apu = Apu.new()
+    b.apu.reset()
+    b.apu.boot_ready()
 }

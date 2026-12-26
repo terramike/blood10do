@@ -60,3 +60,19 @@ canvas:focus { border-color: var(--gold); }
 input[type="file"] { display: block; margin-top: 0.4rem; color: var(--ink); }
 
 .keys { padding-left: 1.1rem; }
+
+.audio, .sram { margin: 0.75rem 0; display: grid; gap: 0.45rem; }
+
+button, input[type="range"] { width: 100%; }
+
+.toggle, .volume { color: var(--ink); display: flex; gap: 0.5rem; align-items: center; }
+
+button {
+  background: #2a1418;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 0.4rem 0.6rem;
+  cursor: pointer;
+}
+
+button:hover { border-color: var(--gold); }
