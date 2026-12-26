@@ -43,9 +43,17 @@
     return mask >>> 0;
   }
 
-  function padMask() {
+  function firstPad() {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-    const pad = pads && pads[0];
+    if (!pads) return null;
+    for (let i = 0; i < pads.length; i++) {
+      if (pads[i]) return pads[i];
+    }
+    return null;
+  }
+
+  function padMask() {
+    const pad = firstPad();
     if (!pad) return 0;
     let mask = 0;
     const pressed = (i) => pad.buttons[i] && pad.buttons[i].pressed;
@@ -92,11 +100,33 @@
     u8View(ptr, bytes.length).set(bytes);
     const rc = wasm.snes_load_rom(ptr, bytes.length) >>> 0;
     wasm.blood_free(ptr, bytes.length);
-    if (rc !== 0) {
-      setStatus("snes_load_rom rejected the local file.");
-      return;
+    const mapperId = wasm.snes_cart_mapper ? wasm.snes_cart_mapper() >>> 0 : 0;
+    const mapper = mapperId === 1 ? "LoROM" : mapperId === 2 ? "HiROM" : mapperId === 3 ? "ExHiROM" : "unknown";
+    const rawLen = wasm.snes_cart_raw_len ? wasm.snes_cart_raw_len() >>> 0 : bytes.length;
+    const romLen = wasm.snes_cart_rom_len ? wasm.snes_cart_rom_len() >>> 0 : bytes.length;
+    const stripped = wasm.snes_cart_header_stripped ? (wasm.snes_cart_header_stripped() >>> 0) !== 0 : false;
+    const coproc = wasm.snes_cart_coprocessor ? (wasm.snes_cart_coprocessor() >>> 0) !== 0 : false;
+    const supported = wasm.snes_cart_supported ? (wasm.snes_cart_supported() >>> 0) !== 0 : false;
+    let title = "";
+    if (wasm.snes_cart_title_ptr && wasm.snes_cart_title_len) {
+      const tptr = wasm.snes_cart_title_ptr() >>> 0;
+      const tlen = wasm.snes_cart_title_len() >>> 0;
+      if (tptr && tlen) {
+        title = Array.from(u8View(tptr, tlen)).map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : " ")).join("").trim();
+      }
     }
-    setStatus("Local file held in wasm memory only: " + file.name + " (" + bytes.length + " bytes). Phase 0 does not execute it.");
+    const support = coproc ? "coprocessor unsupported in v1" : supported ? "supported mapper" : "header not parsed";
+    setStatus(
+      "Local ROM held in wasm memory only: " + file.name +
+      ". Title: " + (title || "(none)") +
+      ". Mapper: " + mapper +
+      ". Raw size: " + rawLen +
+      ". ROM size: " + romLen +
+      ". SMC header stripped: " + (stripped ? "yes" : "no") +
+      ". " + support +
+      ". Load code " + rc +
+      ". Phase 1 keeps the test canvas until the PPU lands."
+    );
   }
 
   async function boot() {
@@ -133,6 +163,12 @@
   });
   window.addEventListener("keyup", (ev) => {
     keys.delete(ev.code);
+  });
+  window.addEventListener("blur", () => {
+    keys.clear();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") keys.clear();
   });
   romInput.addEventListener("change", () => {
     const file = romInput.files && romInput.files[0];

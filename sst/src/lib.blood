@@ -1,0 +1,156 @@
+namespace blood10do.sst
+
+extern service Hold {
+    fn set_handle(h: u64) = "sst_set_handle"
+    fn get_handle() -> u64 = "sst_get_handle"
+}
+
+pub struct Session {
+    pub cpu: blood10do.Cpu
+    pub bus: blood10do.Bus
+}
+
+pub fn Session.new() -> Session {
+    let cpu = blood10do.Cpu.new()
+    cpu.trace = true
+    Session { cpu, bus: blood10do.Bus.flat() }
+}
+
+priv fn handle() -> u64 needs { Hold } { Hold.get_handle() }
+
+@export("sst_init")
+pub fn init() -> u32 needs { Hold } {
+    let old = Hold.get_handle()
+    if old != 0 {
+        let dropped = std.hot.try_box_drop<Session>(old)
+        let _ = dropped
+    }
+    let h = std.hot.box_new<Session>(Session.new())
+    Hold.set_handle(h)
+    0
+}
+
+@export("sst_set_reg")
+pub fn set_reg(which: u32, value: u32) needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    match which {
+        0 => { s.cpu.pc = value.to_u16() }
+        1 => { s.cpu.s = value.to_u16() }
+        9 => { s.cpu.e = value != 0 }
+        2 => { s.cpu.p = value.to_u8() }
+        3 => { s.cpu.a = value.to_u16() }
+        4 => { s.cpu.x = value.to_u16() }
+        5 => { s.cpu.y = value.to_u16() }
+        6 => { s.cpu.dbr = value.to_u8() }
+        7 => { s.cpu.d = value.to_u16() }
+        8 => { s.cpu.pbr = value.to_u8() }
+        _ => {}
+    }
+    if s.cpu.e { s.cpu.s = 0x0100 | (s.cpu.s & 0xff) }
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_get_reg")
+pub fn get_reg(which: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = match which {
+        0 => s.cpu.pc.to_u32(),
+        1 => s.cpu.s.to_u32(),
+        2 => s.cpu.p.to_u32(),
+        3 => s.cpu.a.to_u32(),
+        4 => s.cpu.x.to_u32(),
+        5 => s.cpu.y.to_u32(),
+        6 => s.cpu.dbr.to_u32(),
+        7 => s.cpu.d.to_u32(),
+        8 => s.cpu.pbr.to_u32(),
+        9 => if s.cpu.e { 1u32 } else { 0u32 },
+        _ => 0u32,
+    }
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_poke")
+pub fn poke(addr: u32, val: u32) needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    s.bus.poke(addr, val.to_u8())
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_peek")
+pub fn peek(addr: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = s.bus.peek(addr).to_u32()
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_begin")
+pub fn begin() needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    s.cpu.waiting = false
+    s.cpu.stopped = false
+    s.cpu.nmi_pending = false
+    s.cpu.irq_pending = false
+    s.cpu.abort_pending = false
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_step")
+pub fn step() needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return }
+    s.cpu.clear_trace()
+    s.cpu.step(mut s.bus)
+    std.hot.box_put<Session>(h, move s)
+}
+
+@export("sst_cycle_count")
+pub fn cycle_count() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let n = s.cpu.cyc_addr.len().to_u32()
+    std.hot.box_put<Session>(h, move s)
+    n
+}
+
+@export("sst_cycle_addr")
+pub fn cycle_addr(i: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = if i.to_u64() < s.cpu.cyc_addr.len() { s.cpu.cyc_addr[i.to_u64()] } else { 0 }
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_cycle_val")
+pub fn cycle_val(i: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = if i.to_u64() < s.cpu.cyc_val.len() { s.cpu.cyc_val[i.to_u64()].to_u32() } else { 0 }
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_cycle_has")
+pub fn cycle_has(i: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = if i.to_u64() < s.cpu.cyc_has.len() { s.cpu.cyc_has[i.to_u64()].to_u32() } else { 0 }
+    std.hot.box_put<Session>(h, move s)
+    v
+}
+
+@export("sst_cycle_pins")
+pub fn cycle_pins(i: u32) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let v = if i.to_u64() < s.cpu.cyc_pins.len() { s.cpu.cyc_pins[i.to_u64()].to_u32() } else { 0 }
+    std.hot.box_put<Session>(h, move s)
+    v
+}

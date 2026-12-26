@@ -4,7 +4,7 @@ Capability-jailed SNES emulator in Blood, compiled to WebAssembly for a static p
 
 The court writes the core clean-room from public hardware docs. LakeSnes may judge behavior. LakeSnes code does not enter this tree. Bring your own ROM. The page never uploads it.
 
-Phase 0 is a spike: Blood 0.0.23, `caps: []`, zero wasm imports, a 256x224 test pattern, and a thin browser shell. It is not an emulator yet.
+Phase 1 adds a clean-room cartridge loader and a WDC 65C816 interpreter. The canvas is still the Phase 0 test pattern until the PPU lands.
 
 Spec: `SPEC.md`. Receipts: `RECEIPTS.md`. License: MIT.
 
@@ -25,16 +25,26 @@ node tools/smoke.mjs
 python3 -m http.server --directory host 8080
 ```
 
-Open `http://127.0.0.1:8080/`. Arrow keys move the pattern. Z/X/A/S tint it.
+Open `http://127.0.0.1:8080/`. Arrow keys move the pattern. Z/X/A/S tint it. A local `.sfc` / `.smc` / `.fig` / `.swc` file is parsed in the page; the status line shows title, mapper, sizes, SMC header stripping, and coprocessor support.
+
+`SingleStepTests/65816` is fetched, not vendored:
+
+```sh
+tools/fetch_65816_tests.sh
+blood build sst --emit cdylib -o build/libblood10do_sst.so
+SST65816_DIR="$HOME/.cache/blood10do/65816/v1" python3 tools/run_65816_tests.py
+```
 
 ## Phases
 
 | Phase | Status |
 | --- | --- |
-| 0. Spec, license, wasm spike, browser shell | this tree |
-| 1. 65C816, bus, LoROM | not started |
-| 2. PPU, APU, HiROM, ExHiROM, SRAM | not started |
+| 0. Spec, license, wasm spike, browser shell | done |
+| 1. 65C816, bus, cartridge loader | this tree |
+| 2. PPU, APU | not started |
 | 3. Oracle compares and tribunal properties | not started |
 | 4. GitHub Pages, later SanguineOS embed | waits on Mike's OK |
+
+Phase 1 includes LoROM, HiROM, and ExHiROM mapping, SRAM windows, and coprocessor rejection. PPU and APU stay in Phase 2.
 
 *Agents bound by Blood.*

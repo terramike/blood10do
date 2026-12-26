@@ -43,8 +43,9 @@ if ((e.snes_init() >>> 0) !== 0) {
 const rom = Uint8Array.from([0x53, 0x4e, 0x45, 0x53]);
 const romPtr = e.blood_alloc(rom.length, 1) >>> 0;
 new Uint8Array(e.memory.buffer, romPtr, rom.length).set(rom);
-if ((e.snes_load_rom(romPtr, rom.length) >>> 0) !== 0) {
-  console.error("snes_load_rom failed");
+const loadRc = e.snes_load_rom(romPtr, rom.length) >>> 0;
+if (loadRc !== 0 && loadRc !== 3) {
+  console.error("snes_load_rom failed", loadRc);
   process.exit(1);
 }
 e.blood_free(romPtr, rom.length);
