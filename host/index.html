@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>blood10do</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>blood10do</h1>
+    <p class="tag">Phase 0 spike. The wasm module draws a test pattern. This is not an emulator yet.</p>
+  </header>
+  <main>
+    <canvas id="view" width="256" height="224" tabindex="0"></canvas>
+    <section class="panel">
+      <label class="file">
+        Local ROM (stays in this browser)
+        <input id="rom" type="file" accept=".sfc,.smc,.fig,.swc,application/octet-stream">
+      </label>
+      <p id="status">Load blood10do.wasm, then press keys or plug in a gamepad.</p>
+      <ul class="keys">
+        <li>D-pad: arrows</li>
+        <li>B Z, A X, Y A, X S</li>
+        <li>L Q, R W, Start Enter, Select Shift</li>
+      </ul>
+    </section>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>

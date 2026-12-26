@@ -1,0 +1,69 @@
+namespace blood10do
+
+test "new machine holds a 256x224 rgba framebuffer" {
+    let m = Machine.new()
+    assert m.fb.len() == FB_LEN
+    assert m.audio.len() == AUDIO_LEN
+    assert m.sram.len() == SRAM_LEN
+    assert m.frame == 0
+    assert m.input == 0
+}
+
+test "run_frame advances the counter and writes opaque pixels" {
+    let m = Machine.new()
+    m.run_frame()
+    assert m.frame == 1
+    assert m.fb[3] == 255
+    let last = FB_LEN - 1
+    assert m.fb[last] == 255
+}
+
+test "the same input and frame paint the same first pixel" {
+    let a = Machine.new()
+    let b = Machine.new()
+    a.set_input(BTN_RIGHT | BTN_A)
+    b.set_input(BTN_RIGHT | BTN_A)
+    a.run_frame()
+    b.run_frame()
+    assert a.fb[0] == b.fb[0]
+    assert a.fb[1] == b.fb[1]
+    assert a.fb[2] == b.fb[2]
+}
+
+test "right input shifts the pattern relative to idle" {
+    let idle = Machine.new()
+    let held = Machine.new()
+    held.set_input(BTN_RIGHT)
+    idle.run_frame()
+    held.run_frame()
+    let same = idle.fb[0] == held.fb[0] && idle.fb[1] == held.fb[1] && idle.fb[2] == held.fb[2]
+    assert !same
+}
+
+test "right input moves the white marker off center" {
+    let idle = Machine.new()
+    let held = Machine.new()
+    held.set_input(BTN_RIGHT)
+    idle.run_frame()
+    held.run_frame()
+    let center = ((104 * WIDTH) + 120) * 4
+    let right = ((104 * WIDTH) + 224) * 4
+    assert idle.fb[center] == 255 && idle.fb[center + 1] == 255 && idle.fb[center + 2] == 255
+    assert held.fb[right] == 255 && held.fb[right + 1] == 255 && held.fb[right + 2] == 255
+}
+
+test "B paints a gold bar on the top rows" {
+    let m = Machine.new()
+    m.set_input(BTN_B)
+    m.run_frame()
+    assert m.fb[0] == 255 && m.fb[1] == 220 && m.fb[2] == 80
+}
+
+test "load_rom records length and does not change the framebuffer size" {
+    let m = Machine.new()
+    let rom: Vec<u8> = [1, 2, 3, 4]
+    let rc = m.load_rom(rom.view_of())
+    assert rc == 0
+    assert m.rom_len == 4
+    assert m.fb.len() == FB_LEN
+}
