@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Phase 0 wasm module and copy it next to the static host.
+# Build the wasm module, copy it next to the static host, and pack dist/.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -38,3 +38,4 @@ blood build web --emit cdylib --target wasm32-unknown-unknown -o build/blood10do
 python3 tools/check_wasm_imports.py build/blood10do.wasm
 cp build/blood10do.wasm host/blood10do.wasm
 echo "wrote host/blood10do.wasm ($(wc -c < host/blood10do.wasm) bytes)"
+python3 tools/pack.py

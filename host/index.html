@@ -9,37 +9,68 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
-    <h1>blood10do</h1>
-    <p class="tag">Phase 3. A supported local ROM runs the PPU and the SPC700/S-DSP. Click Enable audio after a user gesture. SRAM stays in this browser.</p>
+  <header class="mast">
+    <div>
+      <p class="kicker">Blood Grimoire · capability-jailed SNES</p>
+      <h1>blood10do</h1>
+    </div>
+    <p class="tag">Local ROM only. The page never uploads a cartridge. Click the viewport or Enable audio after a user gesture.</p>
   </header>
+
   <main>
-    <canvas id="view" width="256" height="224" tabindex="0"></canvas>
-    <section class="panel">
+    <section class="stage" id="stage">
+      <div class="viewport" id="viewport">
+        <canvas id="view" width="256" height="224" tabindex="0" aria-label="SNES framebuffer"></canvas>
+        <p class="drop-hint" id="drop-hint">Drop a .sfc / .smc / .fig ROM or a .srm save</p>
+      </div>
+      <div class="transport" role="toolbar" aria-label="Emulator controls">
+        <button id="pause" type="button">Pause</button>
+        <button id="reset" type="button">Reset</button>
+        <button id="fullscreen" type="button">Fullscreen</button>
+        <button id="aspect" type="button" data-aspect="par">Aspect 8:7</button>
+        <button id="audio-unlock" type="button">Enable audio</button>
+        <button id="mute" type="button" aria-pressed="false">Mute</button>
+        <label class="volume">Vol <input id="volume" type="range" min="0" max="100" value="80"></label>
+      </div>
+    </section>
+
+    <aside class="panel">
       <label class="file">
-        Local ROM (stays in this browser)
+        Local ROM
         <input id="rom" type="file" accept=".sfc,.smc,.fig,.swc,application/octet-stream">
       </label>
-      <div class="audio">
-        <button id="audio-unlock" type="button">Enable audio</button>
-        <label class="toggle"><input id="mute" type="checkbox"> Mute</label>
-        <label class="volume">Volume <input id="volume" type="range" min="0" max="100" value="80"></label>
-      </div>
-      <div class="sram">
+      <div class="sram-row">
         <button id="srm-save" type="button">Save .srm</button>
-        <label class="file">
+        <label class="file compact">
           Load .srm
           <input id="srm-load" type="file" accept=".srm,application/octet-stream">
         </label>
       </div>
       <p id="status">Load blood10do.wasm, then press keys or plug in a gamepad.</p>
-      <ul class="keys">
-        <li>D-pad: arrows</li>
-        <li>B Z, A X, Y A, X S</li>
-        <li>L Q, R W, Start Enter, Select Shift</li>
-      </ul>
-    </section>
+      <section class="legend" aria-label="Input mapping">
+        <h2>Keyboard</h2>
+        <ul>
+          <li>D-pad: arrows</li>
+          <li>B Z · A X · Y A · X S</li>
+          <li>L Q · R W · Start Enter · Select Shift</li>
+        </ul>
+        <h2>Gamepad</h2>
+        <ul>
+          <li>First connected pad wins</li>
+          <li>B / A / Y / X · L / R · Select / Start</li>
+          <li>D-pad or left stick</li>
+        </ul>
+      </section>
+    </aside>
   </main>
+
+  <footer class="status-bar" id="status-bar">
+    <span><em>ROM</em> <strong id="stat-title">none</strong></span>
+    <span><em>Mapper</em> <strong id="stat-mapper">—</strong></span>
+    <span><em>FPS</em> <strong id="stat-fps">0</strong></span>
+    <span><em>Frame</em> <strong id="stat-frames">0</strong></span>
+    <span><em>SRAM</em> <strong id="stat-sram">none</strong></span>
+  </footer>
   <script src="main.js"></script>
 </body>
 </html>
