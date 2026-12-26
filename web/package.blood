@@ -1,0 +1,15 @@
+/// `blood10do.web`: the WebAssembly C-ABI surface. Exports only. Zero host imports.
+/// The module computes. The page reads framebuffer bytes from exported memory and draws.
+Package {
+    name: "blood10do.web"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "blood10do", caps: [] }]
+    ffi: Ffi {
+        symbols: ["snes_*", "blood10do_*"]
+        common: Link {
+            c_sources: ["hold.c"]
+            ld_flags: ["--allow-undefined"]
+        }
+    }
+}

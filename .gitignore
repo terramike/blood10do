@@ -1,0 +1,6 @@
+.blood/
+build/
+host/blood10do.wasm
+__pycache__/
+*.pyc
+.pytest_cache/

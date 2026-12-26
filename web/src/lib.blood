@@ -1,0 +1,103 @@
+/// What the page may call. The module holds zero host imports.
+/// `snes_init` stores the machine in a `std.hot.box_new` handle.
+/// Later calls take the box, mutate the machine, and put the box back.
+namespace blood10do.web
+
+extern service Hold {
+    fn set_handle(h: u64) = "blood10do_set_handle"
+    fn get_handle() -> u64 = "blood10do_get_handle"
+    fn slice_ptr(xs: [u8]) -> u32 = "blood10do_slice_ptr"
+}
+
+priv fn handle() -> u64 needs { Hold } { Hold.get_handle() }
+
+@export("snes_init")
+pub fn init() -> u32 needs { Hold } {
+    let old = Hold.get_handle()
+    if old != 0 {
+        let dropped = std.hot.try_box_drop<blood10do.Machine>(old)
+        let _ = dropped
+    }
+    let h = std.hot.box_new<blood10do.Machine>(blood10do.Machine.new())
+    Hold.set_handle(h)
+    0
+}
+
+@export("snes_load_rom")
+pub fn load_rom(rom: [u8]) -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 1 }
+    let rc = m.load_rom(rom)
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    rc
+}
+
+@export("snes_run_frame")
+pub fn run_frame() needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return }
+    m.run_frame()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+}
+
+@export("snes_set_input")
+pub fn set_input(mask: u32) needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return }
+    m.set_input(mask)
+    std.hot.box_put<blood10do.Machine>(h, move m)
+}
+
+@export("snes_framebuffer_ptr")
+pub fn framebuffer_ptr() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let p = Hold.slice_ptr(m.fb.view_of())
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    p
+}
+
+@export("snes_framebuffer_len")
+pub fn framebuffer_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.fb.len().to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_audio_ptr")
+pub fn audio_ptr() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let p = Hold.slice_ptr(m.audio.view_of())
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    p
+}
+
+@export("snes_audio_len")
+pub fn audio_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.audio.len().to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
+@export("snes_sram_ptr")
+pub fn sram_ptr() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let p = Hold.slice_ptr(m.sram.view_of())
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    p
+}
+
+@export("snes_sram_len")
+pub fn sram_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.sram.len().to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
