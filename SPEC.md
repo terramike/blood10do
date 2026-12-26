@@ -1,6 +1,6 @@
 # blood10do specification
 
-Status: Phase 3. Date: 2026-12-26. Toolchain pin: Blood 0.0.23.
+Status: Phase 4. Date: 2026-12-26. Toolchain pin: Blood 0.0.23.
 
 blood10do is a SNES emulator written in Blood and shipped as a static browser page. The core is clean-room. LakeSnes is a behavioral oracle only. No LakeSnes source, and no other emulator source, enters this tree.
 
@@ -22,7 +22,7 @@ blood build web --emit cdylib --target wasm32-unknown-unknown -o build/blood10do
 
 The built module must list zero host imports. `tools/check_wasm_imports.py` reads the wasm import section and exits non-zero if any import is present. The browser host instantiates the module with an empty import object.
 
-The page is static files: `host/index.html`, `host/main.js`, `host/audio-worklet.js`, `host/style.css`, and the built `blood10do.wasm`. The host makes no third-party network requests.
+The page is static files: `host/index.html`, `host/main.js`, `host/audio-worklet.js`, `host/style.css`, and the built `blood10do.wasm`. `./tools/build.sh` packs those files, plus `favicon.svg` and `.nojekyll`, into `dist/`. `tools/pack.py` also writes `dist/blood10do-standalone.html`, a single file that embeds the CSS, JS, AudioWorklet, and base64 wasm. The host makes no third-party network requests.
 
 ## Clean-room architecture
 
@@ -103,7 +103,7 @@ The browser does not enforce clean-room authorship, ROM copyright, or honesty of
 - The core stays clean-room. LakeSnes stays an oracle.
 - Accuracy claims stay inside the evidence in `RECEIPTS.md` and later test logs.
 - Every Blood package keeps an explicit `caps: []`.
-- GitHub Pages or a SanguineOS embed ships only after Mike's OK.
+- A SanguineOS embed ships only after Mike's OK. The Pages workflow publishes `dist/` after the repository Pages source is set to GitHub Actions.
 
 ## Verification strategy
 
@@ -126,7 +126,7 @@ A passing sample is evidence. A passing sample is not a proof of cycle accuracy.
 
 **Phase 3.** Clean-room SPC700, S-DSP, live CPU/APU ports, 32 kHz stereo output, browser AudioWorklet playback, and cartridge SRAM persistence through IndexedDB and raw `.srm` files. Run `SingleStepTests/spc700`. Cycle-accurate DSP pipeline timing and LakeSnes oracle compares remain later work.
 
-**Phase 4.** Static GitHub Pages deploy after Mike's OK. SanguineOS embed later, same wasm bytes, same C-ABI.
+**Phase 4.** Polished static shell, packed `dist/` and standalone HTML, GitHub Actions CI, and a Pages deploy workflow. SanguineOS embed later, same wasm bytes, same C-ABI.
 
 ## Out of scope for v1
 

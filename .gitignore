@@ -1,5 +1,6 @@
 .blood/
 build/
+dist/
 host/blood10do.wasm
 __pycache__/
 *.pyc

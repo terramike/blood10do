@@ -1,0 +1,92 @@
+name: pages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/blood-0.0.23-linux-x86_64.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  /tmp/blood-0.0.23-linux-x86_64.tar.gz" | sha256sum -c
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood-0.0.23-linux-x86_64.tar.gz -C "$HOME/.blood"
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "$HOME/.blood/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install wasm-ld
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y lld-18 clang
+          sudo ln -sfn "$(command -v wasm-ld-18)" /usr/local/bin/wasm-ld
+          wasm-ld --version
+          clang --version
+
+      - name: blood check
+        run: |
+          blood check core
+          blood check web
+          blood check sst
+
+      - name: blood test core
+        run: blood test core
+
+      - name: blood lint
+        run: blood lint core web sst
+
+      - name: Build wasm and dist
+        run: ./tools/build.sh
+
+      - name: Check wasm imports
+        run: python3 tools/check_wasm_imports.py build/blood10do.wasm
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check host/main.js
+          node --check host/audio-worklet.js
+          node --check dist/main.js
+          node --check dist/audio-worklet.js
+
+      - name: Node ABI smoke
+        run: node tools/smoke.mjs
+
+      - name: Upload dist for Pages
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

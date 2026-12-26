@@ -11,15 +11,27 @@
     KeyQ: BTN.L, KeyW: BTN.R, Enter: BTN.START, ShiftLeft: BTN.SELECT, ShiftRight: BTN.SELECT,
     ArrowUp: BTN.UP, ArrowDown: BTN.DOWN, ArrowLeft: BTN.LEFT, ArrowRight: BTN.RIGHT,
   };
+  const ROM_EXT = [".sfc", ".smc", ".fig", ".swc"];
 
   const canvas = document.getElementById("view");
+  const viewport = document.getElementById("viewport");
+  const stage = document.getElementById("stage");
   const statusEl = document.getElementById("status");
   const romInput = document.getElementById("rom");
   const srmInput = document.getElementById("srm-load");
   const srmSave = document.getElementById("srm-save");
   const audioUnlock = document.getElementById("audio-unlock");
-  const muteInput = document.getElementById("mute");
+  const muteBtn = document.getElementById("mute");
   const volumeInput = document.getElementById("volume");
+  const pauseBtn = document.getElementById("pause");
+  const resetBtn = document.getElementById("reset");
+  const fullscreenBtn = document.getElementById("fullscreen");
+  const aspectBtn = document.getElementById("aspect");
+  const statTitle = document.getElementById("stat-title");
+  const statMapper = document.getElementById("stat-mapper");
+  const statFps = document.getElementById("stat-fps");
+  const statFrames = document.getElementById("stat-frames");
+  const statSram = document.getElementById("stat-sram");
   const ctx = canvas.getContext("2d", { alpha: false });
   const keys = new Set();
 
@@ -29,6 +41,14 @@
   let audioCtx = null;
   let audioNode = null;
   let romKey = "";
+  let lastRom = null;
+  let paused = false;
+  let muted = false;
+  let aspectCrt = false;
+  let hostFrames = 0;
+  let fpsFrames = 0;
+  let fpsStamp = 0;
+  let workletObjectUrl = "";
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -96,6 +116,26 @@
     return Array.from(u8View(tptr, tlen)).map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : " ")).join("").trim();
   }
 
+  function mapperName() {
+    const mapperId = wasm && wasm.snes_cart_mapper ? wasm.snes_cart_mapper() >>> 0 : 0;
+    return mapperId === 1 ? "LoROM" : mapperId === 2 ? "HiROM" : mapperId === 3 ? "ExHiROM" : "—";
+  }
+
+  function sramLabel() {
+    const len = wasm && wasm.snes_sram_len ? wasm.snes_sram_len() >>> 0 : 0;
+    if (!len) return "none";
+    const dirty = wasm.snes_sram_dirty && (wasm.snes_sram_dirty() >>> 0) !== 0;
+    return dirty ? len + " B dirty" : len + " B clean";
+  }
+
+  function refreshStatusBar(fps) {
+    if (statTitle) statTitle.textContent = titleText() || (lastRom ? lastRom.name : "none");
+    if (statMapper) statMapper.textContent = lastRom ? mapperName() : "—";
+    if (statFps) statFps.textContent = String(fps);
+    if (statFrames) statFrames.textContent = String(hostFrames);
+    if (statSram) statSram.textContent = sramLabel();
+  }
+
   function makeRomKey() {
     const checksum = wasm.snes_cart_checksum ? wasm.snes_cart_checksum() >>> 0 : 0;
     const title = titleText();
@@ -159,6 +199,30 @@
     if (wasm.snes_sram_clear_dirty) wasm.snes_sram_clear_dirty();
   }
 
+  function decodeB64(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  async function wasmBytes() {
+    if (globalThis.BLOOD10DO_WASM_B64) return decodeB64(globalThis.BLOOD10DO_WASM_B64);
+    const res = await fetch("blood10do.wasm");
+    if (!res.ok) throw new Error("Could not fetch blood10do.wasm from this origin. Run tools/build.sh first.");
+    return res.arrayBuffer();
+  }
+
+  function workletModuleUrl() {
+    if (globalThis.BLOOD10DO_WORKLET_SRC) {
+      if (workletObjectUrl) URL.revokeObjectURL(workletObjectUrl);
+      const blob = new Blob([globalThis.BLOOD10DO_WORKLET_SRC], { type: "text/javascript" });
+      workletObjectUrl = URL.createObjectURL(blob);
+      return workletObjectUrl;
+    }
+    return "audio-worklet.js";
+  }
+
   function pushAudio() {
     if (!audioNode || !wasm) return;
     const ptr = wasm.snes_audio_ptr() >>> 0;
@@ -172,13 +236,14 @@
   async function unlockAudio() {
     if (!audioCtx) {
       audioCtx = new AudioContext();
-      await audioCtx.audioWorklet.addModule("audio-worklet.js");
+      await audioCtx.audioWorklet.addModule(workletModuleUrl());
       audioNode = new AudioWorkletNode(audioCtx, "blood10do-audio", { outputChannelCount: [2] });
       audioNode.connect(audioCtx.destination);
       audioNode.port.postMessage({ type: "volume", value: Number(volumeInput.value) / 100 });
-      audioNode.port.postMessage({ type: "mute", value: muteInput.checked });
+      audioNode.port.postMessage({ type: "mute", value: muted });
     }
     if (audioCtx.state !== "running") await audioCtx.resume();
+    audioUnlock.textContent = "Audio on";
   }
 
   function blit() {
@@ -190,19 +255,28 @@
     ctx.putImageData(image, 0, 0);
   }
 
-  function frame() {
+  function frame(now) {
     if (!wasm) return;
-    wasm.snes_set_input((keyMask() | padMask()) >>> 0);
-    wasm.snes_run_frame();
-    blit();
-    pushAudio();
-    persistSram().catch(() => {});
+    if (!fpsStamp) fpsStamp = now;
+    if (!paused) {
+      wasm.snes_set_input((keyMask() | padMask()) >>> 0);
+      wasm.snes_run_frame();
+      hostFrames += 1;
+      fpsFrames += 1;
+      blit();
+      pushAudio();
+      persistSram().catch(() => {});
+    }
+    if (now - fpsStamp >= 500) {
+      const fps = Math.round((fpsFrames * 1000) / (now - fpsStamp));
+      fpsFrames = 0;
+      fpsStamp = now;
+      refreshStatusBar(paused ? 0 : fps);
+    }
     requestAnimationFrame(frame);
   }
 
-  async function loadRom(file) {
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
+  async function loadRomBytes(name, bytes) {
     const ptr = wasm.blood_alloc(bytes.length, 1) >>> 0;
     if (!ptr) {
       setStatus("blood_alloc failed for the local ROM bytes.");
@@ -211,8 +285,8 @@
     u8View(ptr, bytes.length).set(bytes);
     const rc = wasm.snes_load_rom(ptr, bytes.length) >>> 0;
     wasm.blood_free(ptr, bytes.length);
-    const mapperId = wasm.snes_cart_mapper ? wasm.snes_cart_mapper() >>> 0 : 0;
-    const mapper = mapperId === 1 ? "LoROM" : mapperId === 2 ? "HiROM" : mapperId === 3 ? "ExHiROM" : "unknown";
+    lastRom = { name, bytes: new Uint8Array(bytes) };
+    const mapper = mapperName();
     const rawLen = wasm.snes_cart_raw_len ? wasm.snes_cart_raw_len() >>> 0 : bytes.length;
     const romLen = wasm.snes_cart_rom_len ? wasm.snes_cart_rom_len() >>> 0 : bytes.length;
     const stripped = wasm.snes_cart_header_stripped ? (wasm.snes_cart_header_stripped() >>> 0) !== 0 : false;
@@ -221,9 +295,11 @@
     const title = titleText();
     romKey = makeRomKey();
     await restoreSram();
+    paused = false;
+    pauseBtn.textContent = "Pause";
     const support = coproc ? "coprocessor unsupported in v1" : supported ? "supported mapper" : "header not parsed";
     setStatus(
-      "Local ROM held in wasm memory only: " + file.name +
+      "Local ROM held in wasm memory only: " + name +
       ". Title: " + (title || "(none)") +
       ". Mapper: " + mapper +
       ". Raw size: " + rawLen +
@@ -235,15 +311,90 @@
         ? ". Running the scanline PPU and SPC700/S-DSP."
         : ". Test canvas stays because this image is not a supported cartridge.")
     );
+    refreshStatusBar(0);
+  }
+
+  async function loadRom(file) {
+    const buf = await file.arrayBuffer();
+    await loadRomBytes(file.name, new Uint8Array(buf));
+  }
+
+  async function loadSrmBytes(bytes) {
+    if (!wasm || !wasm.snes_load_sram) return;
+    const ptr = wasm.blood_alloc(bytes.length, 1) >>> 0;
+    if (!ptr) {
+      setStatus("blood_alloc failed for the local .srm bytes.");
+      return;
+    }
+    u8View(ptr, bytes.length).set(bytes);
+    const rc = wasm.snes_load_sram(ptr, bytes.length) >>> 0;
+    wasm.blood_free(ptr, bytes.length);
+    setStatus(rc === 0 ? "Loaded local .srm into cartridge SRAM." : "This cartridge has no SRAM window.");
+    refreshStatusBar(0);
+  }
+
+  function fileExt(name) {
+    const i = name.lastIndexOf(".");
+    return i >= 0 ? name.slice(i).toLowerCase() : "";
+  }
+
+  async function handleLocalFile(file) {
+    if (!file || !wasm) return;
+    const ext = fileExt(file.name);
+    if (ext === ".srm") {
+      await loadSrmBytes(new Uint8Array(await file.arrayBuffer()));
+      return;
+    }
+    if (ROM_EXT.indexOf(ext) >= 0 || file.type === "application/octet-stream") {
+      await loadRom(file);
+      return;
+    }
+    setStatus("Drop a .sfc, .smc, .fig, .swc ROM or a .srm save.");
+  }
+
+  async function resetMachine() {
+    if (!wasm) return;
+    persistSram().catch(() => {});
+    if ((wasm.snes_init() >>> 0) !== 0) {
+      setStatus("snes_init failed.");
+      return;
+    }
+    if (audioNode) audioNode.port.postMessage({ type: "reset" });
+    hostFrames = 0;
+    paused = false;
+    pauseBtn.textContent = "Pause";
+    if (lastRom) {
+      await loadRomBytes(lastRom.name, lastRom.bytes);
+      setStatus("Reset. Reloaded " + lastRom.name + ".");
+    } else {
+      romKey = "";
+      setStatus("Reset. No ROM loaded. Test canvas stays.");
+    }
+    canvas.focus();
+    refreshStatusBar(0);
+  }
+
+  function setPaused(next) {
+    paused = next;
+    pauseBtn.textContent = paused ? "Resume" : "Pause";
+    if (paused) {
+      keys.clear();
+      wasm.snes_set_input(0);
+      setStatus("Paused.");
+    } else {
+      setStatus("Running.");
+      canvas.focus();
+    }
+  }
+
+  function applyAspect() {
+    canvas.classList.toggle("aspect-crt", aspectCrt);
+    aspectBtn.dataset.aspect = aspectCrt ? "crt" : "par";
+    aspectBtn.textContent = aspectCrt ? "Aspect 4:3" : "Aspect 8:7";
   }
 
   async function boot() {
-    const res = await fetch("blood10do.wasm");
-    if (!res.ok) {
-      setStatus("Could not fetch blood10do.wasm from this origin. Run tools/build.sh first.");
-      return;
-    }
-    const bytes = await res.arrayBuffer();
+    const bytes = await wasmBytes();
     const compiled = await WebAssembly.compile(bytes);
     const imports = WebAssembly.Module.imports(compiled);
     if (imports.length !== 0) {
@@ -260,6 +411,7 @@
     }
     canvas.focus();
     setStatus("Running. ROM files stay on this machine. Keyboard and Gamepad API feed snes_set_input.");
+    refreshStatusBar(0);
     requestAnimationFrame(frame);
   }
 
@@ -288,11 +440,33 @@
   canvas.addEventListener("pointerdown", () => {
     unlockAudio().catch(() => {});
   });
-  muteInput.addEventListener("change", () => {
-    if (audioNode) audioNode.port.postMessage({ type: "mute", value: muteInput.checked });
+  muteBtn.addEventListener("click", () => {
+    muted = !muted;
+    muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+    muteBtn.textContent = muted ? "Unmute" : "Mute";
+    if (audioNode) audioNode.port.postMessage({ type: "mute", value: muted });
   });
   volumeInput.addEventListener("input", () => {
     if (audioNode) audioNode.port.postMessage({ type: "volume", value: Number(volumeInput.value) / 100 });
+  });
+  pauseBtn.addEventListener("click", () => {
+    if (!wasm) return;
+    setPaused(!paused);
+  });
+  resetBtn.addEventListener("click", () => {
+    resetMachine().catch((err) => setStatus(String(err && err.message ? err.message : err)));
+  });
+  aspectBtn.addEventListener("click", () => {
+    aspectCrt = !aspectCrt;
+    applyAspect();
+  });
+  fullscreenBtn.addEventListener("click", () => {
+    const target = stage || document.documentElement;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (target.requestFullscreen) {
+      target.requestFullscreen().catch(() => {});
+    }
   });
   srmSave.addEventListener("click", () => {
     const bytes = sramBytes();
@@ -307,25 +481,46 @@
     a.download = (titleText() || "blood10do") + ".srm";
     a.click();
     URL.revokeObjectURL(url);
+    setStatus("Saved local .srm from cartridge SRAM.");
   });
   srmInput.addEventListener("change", async () => {
     const file = srmInput.files && srmInput.files[0];
-    if (!file || !wasm || !wasm.snes_load_sram) return;
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const ptr = wasm.blood_alloc(bytes.length, 1) >>> 0;
-    if (!ptr) {
-      setStatus("blood_alloc failed for the local .srm bytes.");
-      return;
-    }
-    u8View(ptr, bytes.length).set(bytes);
-    const rc = wasm.snes_load_sram(ptr, bytes.length) >>> 0;
-    wasm.blood_free(ptr, bytes.length);
-    setStatus(rc === 0 ? "Loaded local .srm into cartridge SRAM." : "This cartridge has no SRAM window.");
+    if (!file || !wasm) return;
+    await loadSrmBytes(new Uint8Array(await file.arrayBuffer()));
   });
   window.addEventListener("pagehide", () => {
     persistSram().catch(() => {});
   });
 
+  function preventDrag(ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  ["dragenter", "dragover"].forEach((type) => {
+    viewport.addEventListener(type, (ev) => {
+      preventDrag(ev);
+      viewport.classList.add("drop-ready");
+    });
+    document.body.addEventListener(type, preventDrag);
+  });
+  viewport.addEventListener("dragleave", () => {
+    viewport.classList.remove("drop-ready");
+  });
+  viewport.addEventListener("drop", (ev) => {
+    preventDrag(ev);
+    viewport.classList.remove("drop-ready");
+    const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file) handleLocalFile(file).catch((err) => setStatus(String(err && err.message ? err.message : err)));
+  });
+  document.body.addEventListener("drop", (ev) => {
+    preventDrag(ev);
+    viewport.classList.remove("drop-ready");
+    if (viewport.contains(ev.target)) return;
+    const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file) handleLocalFile(file).catch((err) => setStatus(String(err && err.message ? err.message : err)));
+  });
+
+  applyAspect();
   boot().catch((err) => {
     setStatus(String(err && err.message ? err.message : err));
   });

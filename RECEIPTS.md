@@ -471,4 +471,123 @@ Discipline-only: clean-room authorship, no copyrighted ROMs or SST JSON in git, 
 - Modes 5 and 6 at 512-pixel width.
 - GitHub Pages or a SanguineOS embed.
 
+# blood10do Phase 4 receipts
+
+Date: 2026-12-26. VM: Linux x86_64.
+
+Blood 0.0.23 was installed from the official `anomalyco/blood` `v0.0.23` release archive `blood-0.0.23-linux-x86_64.tar.gz`. `sha256sum -c` reported `OK` against the pinned hash `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`. `lld-18` was installed with apt, and `wasm-ld` was linked to `wasm-ld-18`.
+
+No build output below is invented. Every block is a command that ran on this VM.
+
+## Toolchain
+
+```
+blood --version
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+
+wasm-ld --version
+Ubuntu LLD 18.1.3
+
+clang --version
+Ubuntu clang version 18.1.3 (1ubuntu1)
+```
+
+## Blood check, test, lint
+
+```
+blood check core
+ok: check
+
+blood check web
+ok: check
+
+blood check sst
+ok: check
+
+blood test core
+ok listed=0 picked=65 executed=0 passed=65 failed=0 skipped=0 refused=0 cached=65
+
+blood lint core web sst
+ok: 0 lint findings
+```
+
+## Wasm build and dist pack
+
+```
+./tools/build.sh
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+ok: check
+ok: check
+ok: built blood10do.web -> build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+wrote host/blood10do.wasm (168741 bytes)
+wrote dist/ (168741 wasm bytes)
+wrote dist/blood10do-standalone.html (253356 bytes)
+
+python3 tools/check_wasm_imports.py build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+
+wc -c build/blood10do.wasm dist/blood10do-standalone.html
+168741 build/blood10do.wasm
+253356 dist/blood10do-standalone.html
+```
+
+`dist/` contains `index.html`, `style.css`, `main.js`, `audio-worklet.js`, `blood10do.wasm`, `favicon.svg`, `.nojekyll`, and `blood10do-standalone.html`.
+
+## Node syntax and ABI smoke
+
+```
+node --check host/main.js
+# exit 0
+
+node --check host/audio-worklet.js
+# exit 0
+
+node --check dist/main.js
+# exit 0
+
+node --check dist/audio-worklet.js
+# exit 0
+
+node tools/smoke.mjs
+{"imports":0,"framebuffer_len":229376,"audio_len":2136,"sram_len":2048,"first_pixel":[0,0,2,255],"audio_nonzero":95870,"audio_peak":14007,"sram_roundtrip":90}
+```
+
+## Browser pass
+
+Headless Chrome loaded both `http://127.0.0.1:8094/` (`dist/index.html`) and `http://127.0.0.1:8094/blood10do-standalone.html`. A synthetic LoROM `phase4-homebrew.sfc` drew red and black vertical stripes. Pause held the canvas hash still. Resume and Reset kept the same ROM title. Aspect toggled from `256 / 224` to `4 / 3`. Enable audio registered the worklet and the button became `Audio on`. Load `.srm` and Save `.srm` updated the status line.
+
+Served `dist/index.html` requests:
+
+- `http://127.0.0.1:8094/`
+- `http://127.0.0.1:8094/style.css`
+- `http://127.0.0.1:8094/main.js`
+- `http://127.0.0.1:8094/blood10do.wasm`
+- `http://127.0.0.1:8094/favicon.svg`
+
+Standalone requests:
+
+- `http://127.0.0.1:8094/blood10do-standalone.html`
+
+Off-origin requests: none. Console exceptions: 0. Page exceptions: 0.
+
+The homebrew frame first pixel was `[255,0,0,255]` on both pages. The PPU canvas hash was `56ecfdc5` on both pages.
+
+## Boundary
+
+Compiler-enforced: `caps: []` on `core`, `web`, and `sst`; effect checks; overflow traps unless `@overflow(wrap)` is marked.
+
+Browser-enforced: wasm sandbox with zero imports, CSP, same-origin ROM/`.srm` file reads, IndexedDB on this origin, AudioWorklet from this origin or from a standalone blob URL.
+
+Discipline-only: clean-room authorship, no copyrighted ROMs or SST JSON in git, honest accuracy claims, explicit `caps: []`. The Pages workflow is in this tree. The live `https://terramike.github.io/blood10do/` site still needs the repository Pages source set to GitHub Actions. A SanguineOS embed is not in this PR.
+
+## What this does not verify
+
+- Cycle-accurate SPC700, DSP, PPU, or CPU timing.
+- A LakeSnes oracle compare.
+- Commercial game audio or a human listening session.
+- A physical gamepad or a real fullscreen session.
+- The live GitHub Pages deploy. That runs only after merge to `main` and Pages source set to GitHub Actions.
+- A SanguineOS embed.
+
 
