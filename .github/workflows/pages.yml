@@ -36,8 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y lld-18 clang
-          sudo ln -sfn "$(command -v wasm-ld-18)" /usr/local/bin/wasm-ld
+          sudo apt-get install -y lld clang
           wasm-ld --version
           clang --version
 
