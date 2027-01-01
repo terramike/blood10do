@@ -434,14 +434,34 @@ priv fn Cpu.read_m(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
     lo | (hi << 8)
 }
 
-priv fn Cpu.write_m(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
-    if c.flag_m() {
-        c.write(mut b, addr, val.to_u8(), false)
-    } else {
-        // 65816 writes high byte first for 16-bit stores.
-        c.write(mut b, add_u32(addr, 1), (val >> 8).to_u8(), false)
-        c.write(mut b, addr, val.to_u8(), false)
+// Ordinary word stores write low first. In particular, $2119 can advance
+// VMADD immediately, so $2118 must already have received the low byte.
+priv fn Cpu.store(mut c: Cpu, mut b: Bus, lo: u32, hi: u32, val: u16, byte: bool) {
+    c.write(mut b, lo, val.to_u8(), false)
+    if !byte { c.write(mut b, hi, (val >> 8).to_u8(), false) }
+}
+
+// MLB stays asserted through the read, internal cycle and write-back.
+// In emulation mode the old byte appears on the bus without a valid data access.
+priv fn Cpu.read_for_update(mut c: Cpu, mut b: Bus, lo: u32, hi: u32) -> u16 {
+    let v = c.read(mut b, lo, true, false, false, true).to_u16()
+    let last = lo
+    if !c.flag_m() {
+        v = v | (c.read(mut b, hi, true, false, false, true).to_u16() << 8)
+        last = hi
     }
+    c.record(last & 0xffffff, v.to_u8(), c.e, c.pins(false, false, false, !c.e, true))
+    v
+}
+
+// Read-modify-write instructions (including TSB/TRB) reverse the write order.
+priv fn Cpu.write_back(mut c: Cpu, mut b: Bus, lo: u32, hi: u32, val: u16) {
+    if !c.flag_m() { c.write(mut b, hi, (val >> 8).to_u8(), true) }
+    c.write(mut b, lo, val.to_u8(), true)
+}
+
+priv fn Cpu.write_m(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
+    c.store(mut b, addr, add_u32(addr, 1), val, c.flag_m())
 }
 
 priv fn Cpu.read_x(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
@@ -462,12 +482,7 @@ priv fn Cpu.read_dp(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
 }
 
 priv fn Cpu.write_dp(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
-    if c.flag_m() {
-        c.write(mut b, addr & 0xffff, val.to_u8(), false)
-    } else {
-        c.write(mut b, dp_next(addr), (val >> 8).to_u8(), false)
-        c.write(mut b, addr & 0xffff, val.to_u8(), false)
-    }
+    c.store(mut b, addr & 0xffff, dp_next(addr), val, c.flag_m())
 }
 
 priv fn Cpu.read_x_dp(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
@@ -478,21 +493,11 @@ priv fn Cpu.read_x_dp(mut c: Cpu, mut b: Bus, addr: u32) -> u16 {
 }
 
 priv fn Cpu.write_x_dp(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
-    if c.flag_x() {
-        c.write(mut b, addr & 0xffff, val.to_u8(), false)
-    } else {
-        c.write(mut b, dp_next(addr), (val >> 8).to_u8(), false)
-        c.write(mut b, addr & 0xffff, val.to_u8(), false)
-    }
+    c.store(mut b, addr & 0xffff, dp_next(addr), val, c.flag_x())
 }
 
 priv fn Cpu.write_x(mut c: Cpu, mut b: Bus, addr: u32, val: u16) {
-    if c.flag_x() {
-        c.write(mut b, addr, val.to_u8(), false)
-    } else {
-        c.write(mut b, add_u32(addr, 1), (val >> 8).to_u8(), false)
-        c.write(mut b, addr, val.to_u8(), false)
-    }
+    c.store(mut b, addr, add_u32(addr, 1), val, c.flag_x())
 }
 
 priv fn Cpu.imm_m(mut c: Cpu, mut b: Bus) -> u16 {
@@ -652,8 +657,7 @@ pub fn Cpu.reset(mut c: Cpu, mut b: Bus) {
 }
 
 priv fn Cpu.rmw_m(mut c: Cpu, mut b: Bus, addr: u32, kind: u8) {
-    let v = c.read_m(mut b, addr)
-    c.idle(mut b, addr)
+    let v = c.read_for_update(mut b, addr, add_u32(addr, 1))
     let wide = !c.flag_m()
     let out: u16 = 0
     if kind == 0 {
@@ -697,12 +701,11 @@ priv fn Cpu.rmw_m(mut c: Cpu, mut b: Bus, addr: u32, kind: u8) {
         out = if wide { sub_u16(v, 1) } else { add_u8(v.to_u8(), 0xff).to_u16() }
         if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
     }
-    c.write_m(mut b, addr, out)
+    c.write_back(mut b, addr, add_u32(addr, 1), out)
 }
 
 priv fn Cpu.rmw_dp(mut c: Cpu, mut b: Bus, addr: u32, kind: u8) {
-    let v = c.read_dp(mut b, addr)
-    c.idle(mut b, addr & 0xffff)
+    let v = c.read_for_update(mut b, addr & 0xffff, dp_next(addr))
     let wide = !c.flag_m()
     let out: u16 = 0
     if kind == 0 {
@@ -742,7 +745,7 @@ priv fn Cpu.rmw_dp(mut c: Cpu, mut b: Bus, addr: u32, kind: u8) {
         out = if wide { sub_u16(v, 1) } else { add_u8(v.to_u8(), 0xff).to_u16() }
         if wide { c.nz16(out) } else { c.nz8(out.to_u8()) }
     }
-    c.write_dp(mut b, addr, out)
+    c.write_back(mut b, addr & 0xffff, dp_next(addr), out)
 }
 
 priv fn Cpu.asl_a(mut c: Cpu) {
@@ -1042,18 +1045,16 @@ pub fn Cpu.step(mut c: Cpu, mut b: Bus) {
         0xc6 => { let a = c.addr_dir(mut b); c.rmw_dp(mut b, a, 5) }
         0x04 => {
             let a = c.addr_dir(mut b)
-            let v = c.read_dp(mut b, a)
-            c.idle(mut b, a)
+            let v = c.read_for_update(mut b, a & 0xffff, dp_next(a))
             c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
-            c.write_dp(mut b, a, v | (if c.flag_m() { c.a & 0xff } else { c.a }))
+            c.write_back(mut b, a & 0xffff, dp_next(a), v | (if c.flag_m() { c.a & 0xff } else { c.a }))
         }
         0x14 => {
             let a = c.addr_dir(mut b)
-            let v = c.read_dp(mut b, a)
-            c.idle(mut b, a)
+            let v = c.read_for_update(mut b, a & 0xffff, dp_next(a))
             c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
             let mask = if c.flag_m() { (c.a & 0xff) ^ 0xff } else { c.a ^ 0xffff }
-            c.write_dp(mut b, a, v & mask)
+            c.write_back(mut b, a & 0xffff, dp_next(a), v & mask)
         }
         0x15 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
         0x35 => { let a = c.addr_dir_idx(mut b, c.x); let v = c.read_dp(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }
@@ -1123,18 +1124,16 @@ pub fn Cpu.step(mut c: Cpu, mut b: Bus) {
         0xce => { let a = c.addr_abs(mut b); c.rmw_m(mut b, a, 5) }
         0x0c => {
             let a = c.addr_abs(mut b)
-            let v = c.read_m(mut b, a)
-            c.idle(mut b, a)
+            let v = c.read_for_update(mut b, a, add_u32(a, 1))
             c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
-            c.write_m(mut b, a, v | (if c.flag_m() { c.a & 0xff } else { c.a }))
+            c.write_back(mut b, a, add_u32(a, 1), v | (if c.flag_m() { c.a & 0xff } else { c.a }))
         }
         0x1c => {
             let a = c.addr_abs(mut b)
-            let v = c.read_m(mut b, a)
-            c.idle(mut b, a)
+            let v = c.read_for_update(mut b, a, add_u32(a, 1))
             c.set_flag(FLAG_Z, if c.flag_m() { (c.a.to_u8() & v.to_u8()) == 0 } else { (c.a & v) == 0 })
             let mask = if c.flag_m() { (c.a & 0xff) ^ 0xff } else { c.a ^ 0xffff }
-            c.write_m(mut b, a, v & mask)
+            c.write_back(mut b, a, add_u32(a, 1), v & mask)
         }
         0x1d => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a | v) & 0xff } else { c.a | v }) }
         0x3d => { let a = c.addr_abs_idx(mut b, c.x, false); let v = c.read_m(mut b, a); c.lda_set(if c.flag_m() { (c.a & v) & 0xff } else { c.a & v }) }

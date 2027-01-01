@@ -43,6 +43,56 @@ test "XCE enters native mode and REP widens registers" {
     assert (cpu.p & FLAG_X) == 0
 }
 
+test "word stores to VRAM complete each word before the high port advances" {
+    let bus = Bus.snes()
+    let cpu = Cpu.new()
+    cpu.e = false
+    cpu.p = FLAG_I
+    cpu.pc = 0x0100
+    cpu.a = 0x1234
+    cpu.x = 0x5678
+    cpu.d = 0x2100
+    bus.write(0x2115, 0x80)
+    bus.write(0x2116, 0)
+    bus.write(0x2117, 0)
+    // STA long $002118, STX $18 with direct page at $2100.
+    bus.poke(0x0100, 0x8f)
+    bus.poke(0x0101, 0x18)
+    bus.poke(0x0102, 0x21)
+    bus.poke(0x0103, 0)
+    bus.poke(0x0104, 0x86)
+    bus.poke(0x0105, 0x18)
+    cpu.step(mut bus)
+    cpu.step(mut bus)
+    assert bus.ppu.vram[0] == 0x34 && bus.ppu.vram[1] == 0x12
+    assert bus.ppu.vram[2] == 0x78 && bus.ppu.vram[3] == 0x56
+    assert bus.ppu.vmadd == 2
+}
+
+test "word STZ writes low first but INC writes back high first" {
+    let bus = Bus.snes()
+    let cpu = Cpu.new()
+    cpu.e = false
+    cpu.p = FLAG_I
+    cpu.pc = 0x0100
+    cpu.trace = true
+    bus.poke(0x0100, 0x9c)
+    bus.poke(0x0101, 0x00)
+    bus.poke(0x0102, 0x02)
+    bus.poke(0x0103, 0xee)
+    bus.poke(0x0104, 0x00)
+    bus.poke(0x0105, 0x02)
+    cpu.step(mut bus)
+    assert cpu.cyc_addr[3] == 0x0200 && cpu.cyc_addr[4] == 0x0201
+    assert (cpu.cyc_pins[3] & PIN_L) == 0
+    cpu.clear_trace()
+    cpu.step(mut bus)
+    assert cpu.cyc_addr[5] == 0x0201
+    assert (cpu.cyc_pins[3] & PIN_L) != 0 && (cpu.cyc_pins[7] & PIN_L) != 0
+    assert cpu.cyc_addr[6] == 0x0201 && cpu.cyc_addr[7] == 0x0200
+    assert bus.read(0x0200) == 1
+}
+
 test "SNES bus reads WRAM mirror and LoROM cart" {
     let bus = Bus.snes()
     bus.write(0x7e0010, 0x5a)

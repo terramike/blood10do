@@ -182,10 +182,15 @@ pub fn score_header(rom: [u8], off: u64, mapper: u8) -> i32 {
     score
 }
 
-priv fn coprocessor_cart(map_mode: u8, cart_type: u8) -> bool {
-    let mode = map_mode & 0x0f
-    if mode == 2 || mode == 3 || mode == 0x0a { return true }
-    let lo = cart_type & 0x0f
+priv fn coprocessor_cart(cart: Cart, verified: bool) -> bool {
+    // Some ROM-only LoROM headers have a nonstandard map byte. Trust the
+    // chipset field in this case only if both the header pair and ROM sum agree.
+    let mode = cart.map_mode & 0x0f
+    if mode == 2 || mode == 3 {
+        return !(cart.mapper == MAP_LOROM && cart.cart_type == 0 && verified)
+    }
+    if mode == 0x0a { return true }
+    let lo = cart.cart_type & 0x0f
     lo >= 3
 }
 
@@ -297,10 +302,10 @@ pub fn Cart.parse(raw: [u8]) -> Cart {
     cart.complement = read_u16(view, off + 0x1c)
     cart.checksum = read_u16(view, off + 0x1e)
     cart.reset_vector = read_u16(view, off + 0x3c)
-    cart.checksum_ok = wrap_add_u16(cart.checksum, cart.complement) == 0xffff
+    let complement_ok = wrap_add_u16(cart.checksum, cart.complement) == 0xffff
     let computed = compute_checksum(view)
-    if computed == cart.checksum { cart.checksum_ok = true }
-    cart.coprocessor = coprocessor_cart(cart.map_mode, cart.cart_type)
+    cart.checksum_ok = complement_ok || computed == cart.checksum
+    cart.coprocessor = coprocessor_cart(cart, complement_ok && computed == cart.checksum)
     let sram_len = sram_bytes(cart.sram_size_code)
     if sram_len > 0 {
         cart.sram = Vec.filled<u8>(sram_len, 0)

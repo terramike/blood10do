@@ -131,6 +131,39 @@ test "coprocessor cartridges parse and are flagged unsupported" {
     assert !cart.supported
 }
 
+priv fn set_test_checksum(mut rom: Vec<u8>) {
+    // The initial checksum and complement already sum to $1FE in bytes.
+    let sum = compute_checksum(rom.view_of())
+    let inverse = sum ^ 0xffff
+    rom[0x7fdc] = inverse.to_u8()
+    rom[0x7fdd] = (inverse >> 8).to_u8()
+    rom[0x7fde] = sum.to_u8()
+    rom[0x7fdf] = (sum >> 8).to_u8()
+}
+
+test "verified ROM-only LoROM headers can have atypical map bytes" {
+    let rom = make_lorom(0, 0)
+    rom[0x7fd5] = 0x53
+    set_test_checksum(mut rom)
+    let first = Cart.parse(rom.view_of())
+    assert first.mapper == MAP_LOROM && first.supported && !first.coprocessor
+    rom[0x7fd5] = 0x32
+    set_test_checksum(mut rom)
+    let second = Cart.parse(rom.view_of())
+    assert second.mapper == MAP_LOROM && second.supported && !second.coprocessor
+    rom[1] = 1
+    let damaged = Cart.parse(rom.view_of())
+    assert !damaged.supported
+}
+
+test "a verified S-DD1 header still requires its coprocessor" {
+    let rom = make_lorom(0, 0x43)
+    rom[0x7fd5] = 0x32
+    set_test_checksum(mut rom)
+    let cart = Cart.parse(rom.view_of())
+    assert cart.coprocessor && !cart.supported
+}
+
 test "empty input does not panic" {
     let empty: Vec<u8> = []
     let cart = Cart.parse(empty.view_of())
