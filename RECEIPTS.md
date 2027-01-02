@@ -641,4 +641,43 @@ Headless Chrome loaded `dist/index.html` and `dist/blood10do-standalone.html`, l
 - Cycle-accurate DSP pipeline timing or a LakeSnes oracle compare.
 - The live GitHub Pages deploy.
 
+## Echo static, 2027-01-02
+
+The commercial ROM Mike heard was not available here and was not committed. A synthetic echo case reproduced the static: with echo feedback and FIR enabled, the loudest sample-to-sample jump was 32771. Echo RAM was being written with `sample << 1`. A 16-bit mix louder than 16383 overflowed that shift and flipped the stored sign. Test tones stayed under that level, so they sounded clean. The write now drops the low bit and stores the 15-bit sample left-aligned, which is what the later `>> 1` read expects.
+
+Before the fix, `blood test core` failed `echo feedback keeps a loud BRR tone free of full-scale jumps` with `32771 >= 20000`. After the fix:
+
+```
+blood test core
+ok listed=0 picked=91 executed=0 passed=91 failed=0 skipped=0 refused=0 cached=91
+
+blood lint core web
+ok: 0 lint findings
+
+./tools/build.sh
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+ok: check
+ok: check
+ok: built blood10do.web -> build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+wrote host/blood10do.wasm (174370 bytes)
+wrote dist/ (174370 wasm bytes)
+wrote dist/blood10do-standalone.html (261179 bytes)
+
+python3 tools/check_wasm_imports.py build/blood10do.wasm
+build/blood10do.wasm: 0 imports
+
+node tools/audio_test.mjs
+{"rms":6798.5,"peak":8006,"dominant_hz":500,"spectral_centroid_hz":1564.6,"highband_frac_ge_4k":0.1,"zero_cross_hz":498.4,"sample_counts_tail":[534,534,534,534,534]}
+
+node tools/audio_diag.mjs --wav /tmp/square.wav --frames 30
+label square-tone, frames 30, wav /tmp/square.wav, log /tmp/square.dsp.txt, dsp_writes 12
+```
+
+`/tmp/square.wav` is stereo, 32000 Hz, 16-bit, 16020 frames. The DSP log recorded the square ROM's 12 register writes, including `5d 04`, `6c 20`, and `4c 01`.
+
+Headless Chrome loaded `http://127.0.0.1:8765/` and `http://127.0.0.1:8765/blood10do-standalone.html`, loaded `/tmp/square-tone.sfc`, and clicked Enable audio. Both reported `Audio on`, frame counts rising at 60 FPS, and worklet PCM peak 8006. Opening the standalone file as `file://` loaded the ROM, but Enable audio left the button on `Enable audio` and the status line reported that the blob worklet module failed to load. That file-URL path was not changed in this fix.
+
+This still does not include a listening pass on The Addams Family. Mike can run `node tools/audio_diag.mjs <rom> --wav out.wav --frames 180` on that ROM locally.
+
 

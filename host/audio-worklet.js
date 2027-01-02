@@ -10,6 +10,12 @@ class Blood10doAudioProcessor extends AudioWorkletProcessor {
       const msg = ev.data || {};
       if (msg.type === "pcm" && msg.samples) {
         this.frames.push(msg.samples);
+        // Keep about four NTSC frames queued. A longer queue only adds latency.
+        while (this.available() - this.read > 534 * 4 && this.frames.length > 1) {
+          const dropped = this.frames.shift();
+          this.read -= dropped.length >> 1;
+          if (this.read < 0) this.read = 0;
+        }
       } else if (msg.type === "mute") {
         this.muted = !!msg.value;
       } else if (msg.type === "volume") {

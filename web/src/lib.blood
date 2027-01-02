@@ -200,6 +200,40 @@ pub fn cart_checksum() -> u32 needs { Hold } {
     n
 }
 
+@export("snes_dsp_log_enable")
+pub fn dsp_log_enable(on: u32) needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return }
+    m.dsp_log_enable(on != 0)
+    std.hot.box_put<blood10do.Machine>(h, move m)
+}
+
+@export("snes_dsp_log_clear")
+pub fn dsp_log_clear() needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return }
+    m.dsp_log_clear()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+}
+
+@export("snes_dsp_log_ptr")
+pub fn dsp_log_ptr() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let p = if m.bus.apu.dsp.log.len() == 0 { 0 } else { Hold.slice_ptr(m.bus.apu.dsp.log.view_of()) }
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    p
+}
+
+@export("snes_dsp_log_len")
+pub fn dsp_log_len() -> u32 needs { Hold } {
+    let h = handle()
+    let .Some(m) = std.hot.try_box_take<blood10do.Machine>(h) else { return 0 }
+    let n = m.bus.apu.dsp.log.len().to_u32()
+    std.hot.box_put<blood10do.Machine>(h, move m)
+    n
+}
+
 @export("snes_cart_title_len")
 pub fn cart_title_len() -> u32 needs { Hold } {
     let h = handle()

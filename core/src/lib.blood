@@ -293,3 +293,11 @@ pub fn Machine.clear_sram_dirty(mut m: Machine) {
     m.cart.sram_dirty = false
     m.bus.cart.sram_dirty = false
 }
+
+pub fn Machine.dsp_log_enable(mut m: Machine, on: bool) {
+    m.bus.apu.dsp.log_on = on
+}
+
+pub fn Machine.dsp_log_clear(mut m: Machine) {
+    m.bus.apu.dsp.log = []
+}

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Headless audio diagnostic. Builds nothing commercial. Pass a local ROM path
-// or omit it to run the built-in square-tone upload ROM.
+// Headless audio diagnostic. Builds nothing commercial.
+//   node tools/audio_diag.mjs <rom> --wav out.wav --frames N
+// Omit the ROM to run the built-in square-tone upload ROM.
+// --wav also writes <wav>.dsp.txt unless --log names another file.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -177,10 +179,71 @@ export function analyze(left, sampleRate = 32000) {
   };
 }
 
+function parseArgs(argv) {
+  const out = { wasm: "build/blood10do.wasm", rom: "", frames: 90, wav: "", log: "" };
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--wav") out.wav = argv[++i] || "";
+    else if (a === "--frames") out.frames = Number(argv[++i] || 90);
+    else if (a === "--log") out.log = argv[++i] || "";
+    else if (a === "--wasm") out.wasm = argv[++i] || out.wasm;
+    else positional.push(a);
+  }
+  if (positional[0] && positional[0].endsWith(".wasm")) {
+    out.wasm = positional[0];
+    out.rom = positional[1] || "";
+    if (positional[2]) out.frames = Number(positional[2]);
+  } else if (positional[0]) {
+    out.rom = positional[0];
+    if (positional[1] && !positional[1].startsWith("--")) out.frames = Number(positional[1]);
+  }
+  if (out.wav && !out.log) out.log = out.wav.replace(/\.wav$/i, "") + ".dsp.txt";
+  return out;
+}
+
+function writeWav(path, pcm, sampleRate = 32000) {
+  const dataBytes = pcm.length * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(2, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 4, 28);
+  buf.writeUInt16LE(4, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < pcm.length; i++) buf.writeInt16LE(pcm[i], 44 + i * 2);
+  fs.writeFileSync(path, buf);
+}
+
+function writeDspLog(path, writes) {
+  const counts = new Array(128).fill(0);
+  const last = new Array(128).fill(null);
+  const lines = ["# dsp writes", `# count ${writes.length}`];
+  for (const [reg, val] of writes) {
+    counts[reg]++;
+    last[reg] = val;
+    lines.push(`${reg.toString(16).padStart(2, "0")} ${val.toString(16).padStart(2, "0")}`);
+  }
+  lines.push("# per-register count last");
+  for (let reg = 0; reg < 128; reg++) {
+    if (!counts[reg]) continue;
+    lines.push(`${reg.toString(16).padStart(2, "0")} ${counts[reg]} ${last[reg].toString(16).padStart(2, "0")}`);
+  }
+  fs.writeFileSync(path, lines.join("\n") + "\n");
+}
+
 if (isMain) {
-  const wasmPath = process.argv[2] || "build/blood10do.wasm";
-  const romPath = process.argv[3] || "";
-  const frames = Number(process.argv[4] || 90);
+  const args = parseArgs(process.argv.slice(2));
+  const wasmPath = args.wasm;
+  const romPath = args.rom;
+  const frames = args.frames;
   const bytes = fs.readFileSync(wasmPath);
   const compiled = await WebAssembly.compile(bytes);
   const instance = await WebAssembly.instantiate(compiled, {});
@@ -196,17 +259,30 @@ if (isMain) {
     return rc;
   }
 
-  function readLeft() {
+  function readPcm() {
     const ap = e.snes_audio_ptr() >>> 0;
     const al = e.snes_audio_len() >>> 0;
     const pcm = new Int16Array(e.memory.buffer, ap, al >> 1);
+    const copy = new Int16Array(pcm.length);
+    copy.set(pcm);
     const left = [];
     let nonzero = 0;
-    for (let i = 0; i < pcm.length; i += 2) {
-      left.push(pcm[i]);
-      if (pcm[i]) nonzero++;
+    for (let i = 0; i < copy.length; i += 2) {
+      left.push(copy[i]);
+      if (copy[i]) nonzero++;
     }
-    return { left, nonzero, samples: left.length };
+    return { left, pcm: copy, nonzero, samples: left.length };
+  }
+
+  function readDspWrites() {
+    if (!e.snes_dsp_log_len) return [];
+    const n = e.snes_dsp_log_len() >>> 0;
+    if (!n) return [];
+    const ptr = e.snes_dsp_log_ptr() >>> 0;
+    const bytes = new Uint8Array(e.memory.buffer, ptr, n);
+    const writes = [];
+    for (let i = 0; i + 1 < bytes.length; i += 2) writes.push([bytes[i], bytes[i + 1]]);
+    return writes;
   }
 
   const rom = romPath ? new Uint8Array(fs.readFileSync(romPath)) : makeSquareRom();
@@ -215,16 +291,29 @@ if (isMain) {
     console.error("load failed", label);
     process.exit(1);
   }
+  if (args.log && e.snes_dsp_log_enable) {
+    e.snes_dsp_log_clear();
+    e.snes_dsp_log_enable(1);
+  }
   const all = [];
+  const stereo = [];
   const perFrame = [];
   for (let f = 0; f < frames; f++) {
     e.snes_run_frame();
-    const cur = readLeft();
+    const cur = readPcm();
     all.push(...cur.left);
+    for (let i = 0; i < cur.pcm.length; i++) stereo.push(cur.pcm[i]);
     if (f < 4 || f === frames - 1) {
       perFrame.push({ f, samples: cur.samples, nonzero: cur.nonzero, first: cur.left[0], last: cur.left[cur.left.length - 1] });
     }
   }
   const stats = analyze(all);
-  console.log(JSON.stringify({ label, load: 0, frames, perFrame, ...stats }, null, 2));
+  if (args.wav) writeWav(args.wav, stereo);
+  let dspWrites = 0;
+  if (args.log) {
+    const writes = readDspWrites();
+    dspWrites = writes.length;
+    writeDspLog(args.log, writes);
+  }
+  console.log(JSON.stringify({ label, load: 0, frames, wav: args.wav || null, log: args.log || null, dsp_writes: dspWrites, perFrame, ...stats }, null, 2));
 }
