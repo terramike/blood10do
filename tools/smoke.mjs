@@ -27,6 +27,10 @@ const need = [
   "snes_sram_len",
   "snes_load_sram",
   "snes_sram_dirty",
+  "snes_dsp_log_enable",
+  "snes_dsp_log_clear",
+  "snes_dsp_log_ptr",
+  "snes_dsp_log_len",
 ];
 const exported = new Set(WebAssembly.Module.exports(compiled).map((e) => e.name));
 for (const name of need) {

@@ -39,6 +39,8 @@ pub struct Dsp {
     pub last_l: i16
     pub last_r: i16
     pub even_sample: bool
+    pub log_on: bool
+    pub log: Vec<u8>
 }
 
 pub fn Voice.new() -> Voice {
@@ -81,6 +83,8 @@ pub fn Dsp.new() -> Dsp {
         last_l: 0,
         last_r: 0,
         even_sample: true,
+        log_on: false,
+        log: [],
     }
 }
 
@@ -91,6 +95,10 @@ pub fn Dsp.read(d: Dsp, addr: u8) -> u8 {
 pub fn Dsp.write(mut d: Dsp, addr: u8, val: u8) {
     let a = addr & 0x7f
     d.regs[a.to_u64()] = val
+    if d.log_on && d.log.len() < 65536 {
+        d.log.push(a)
+        d.log.push(val)
+    }
     if a == 0x4c {
         d.kon_latch = d.kon_latch | val
     }
@@ -648,6 +656,12 @@ priv fn Dsp.event(d: Dsp, r: u8) -> bool {
 priv fn clamp16(v: i32) -> i32 {
     if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v }
 }
+
+/// Truncate to signed 16 bits. The FIR sum of taps 0-6 wraps; it is not clamped.
+priv fn wrap16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffff
+    if (u & 0x8000) != 0 { (u | 0xffff0000).to_i32() } else { u.to_i32() }
+}
 @overflow(wrap)
 priv fn clamp15(v: i32) -> i32 {
     let c = clamp16(v)
@@ -895,7 +909,7 @@ priv fn fir(hist: Vec<i16>, pos: u8, regs: Vec<u8>) -> i32 {
     let acc = acc + ((s4 * c4) >> 6)
     let acc = acc + ((s5 * c5) >> 6)
     let acc = acc + ((s6 * c6) >> 6)
-    let acc16 = clamp16(acc).to_i16().to_i32()
+    let acc16 = wrap16(acc)
     let out = clamp16(acc16 + ((s7 * c7) >> 6))
     (out >> 1) << 1
 }
@@ -974,8 +988,11 @@ pub fn Dsp.sample(mut d: Dsp, mut aram: Vec<u8>) -> (i16, i16) {
     }
 
     let esa = d.regs[0x6d].to_u16() << 8
-    let edl = (d.regs[0x7d] & 0x0f).to_u16()
-    d.echo_len = if edl == 0 { 1 } else { edl << 9 }
+    // EDL takes effect only when the echo index is 0, matching the DSP.
+    if d.echo_idx == 0 {
+        let edl = (d.regs[0x7d] & 0x0f).to_u16()
+        d.echo_len = if edl == 0 { 1 } else { edl << 9 }
+    }
     let eoff = esa + (d.echo_idx << 2)
     let el = aram_i16(aram, eoff) >> 1
     let er = aram_i16(aram, eoff + 2) >> 1
@@ -999,8 +1016,11 @@ pub fn Dsp.sample(mut d: Dsp, mut aram: Vec<u8>) -> (i16, i16) {
         let efb = sext8(d.regs[0x0d])
         let wr_l = clamp16(echo_l + ((fir_l * efb) >> 7))
         let wr_r = clamp16(echo_r + ((fir_r * efb) >> 7))
-        aram_write_i16(mut aram, eoff, (wr_l.to_i16() << 1))
-        aram_write_i16(mut aram, eoff + 2, (wr_r.to_i16() << 1))
+        // Echo RAM holds a 15-bit sample left-aligned in 16 bits: drop the low
+        // bit, do not shift the 16-bit mix. A << 1 overflows once |sample| > 16383
+        // and flips the stored sign, which commercial echo drivers hear as static.
+        aram_write_i16(mut aram, eoff, clamp15(wr_l).to_i16())
+        aram_write_i16(mut aram, eoff + 2, clamp15(wr_r).to_i16())
     }
     d.echo_idx = d.echo_idx + 1
     if d.echo_idx >= d.echo_len { d.echo_idx = 0 }

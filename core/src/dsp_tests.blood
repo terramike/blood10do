@@ -116,6 +116,11 @@ priv fn setup_voice0(mut d: Dsp, mut aram: Vec<u8>, pitch_hi: u8) {
     aram[0x0403] = 0x03
 }
 
+test "signed right shift of a negative i32 stays negative" {
+    let v: i32 = -127000
+    assert (v >> 7) == -993
+}
+
 test "asr preserves negative values" {
     assert asr(-2048, 11) == -1
     assert asr(-16384 * 1024, 11) == -8192
@@ -408,6 +413,243 @@ test "NTSC frame emits about 534 DSP samples and 17088 SPC cycles" {
     assert s1 <= 534
     assert s2 <= 534
     assert s3 <= 534
+}
+
+priv fn fill_tone_brr(mut aram: Vec<u8>) {
+    aram[0x0300] = 0xc0
+    let i: u64 = 1
+    while i < 9 {
+        aram[0x0300 + i] = 0x33
+        i += 1
+    }
+    aram[0x0309] = 0xc3
+    i = 1
+    while i < 9 {
+        aram[0x0309 + i] = 0xcc
+        i += 1
+    }
+}
+
+priv fn run_samples(mut d: Dsp, mut aram: Vec<u8>, n: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let i: u64 = 0
+    while i < n {
+        let pair = d.sample(mut aram)
+        out.push(pair.0)
+        i += 1
+    }
+    out
+}
+
+priv fn jump_count(samples: Vec<i16>, thresh: i32) -> u64 {
+    let jumps: u64 = 0
+    let i: u64 = 1
+    while i < samples.len() {
+        let dlt = samples[i].to_i32() - samples[i - 1].to_i32()
+        let ad = if dlt < 0 { 0 - dlt } else { dlt }
+        if ad > thresh { jumps += 1 }
+        i += 1
+    }
+    jumps
+}
+
+priv fn peak_of(samples: Vec<i16>) -> i32 {
+    let peak: i32 = 0
+    let i: u64 = 0
+    while i < samples.len() {
+        let v = samples[i].to_i32()
+        let a = if v < 0 { 0 - v } else { v }
+        if a > peak { peak = a }
+        i += 1
+    }
+    peak
+}
+
+priv fn max_jump(samples: Vec<i16>, start: u64) -> i32 {
+    let maxj: i32 = 0
+    let i = start
+    while i < samples.len() {
+        let dlt = samples[i].to_i32() - samples[i - 1].to_i32()
+        let ad = if dlt < 0 { 0 - dlt } else { dlt }
+        if ad > maxj { maxj = ad }
+        i += 1
+    }
+    maxj
+}
+
+test "echo feedback keeps a loud BRR tone free of full-scale jumps" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    d.write(0x4c, 1)
+    let dry = run_samples(mut d, mut aram, 256)
+    d.regs[0x6d] = 0x60
+    d.regs[0x7d] = 1
+    d.regs[0x0d] = 0x40
+    d.regs[0x2c] = 0x40
+    d.regs[0x3c] = 0x40
+    d.regs[0x4d] = 0x01
+    d.regs[0x0f] = 0x20
+    d.regs[0x1f] = 0x40
+    d.regs[0x2f] = 0xf0
+    d.regs[0x7f] = 0x7f
+    d.regs[0x6c] = 0x00
+    let wet = run_samples(mut d, mut aram, 1600)
+    assert peak_of(dry) > 1000
+    assert peak_of(wet) > peak_of(dry)
+    assert peak_of(wet) <= 32767
+    // A left-shift overflow on echo writeback flips the stored sign and
+    // produces jumps near 32768. A clamped 15-bit echo stays continuous.
+    assert max_jump(wet, 513) < 20000
+}
+
+test "echo writeback keeps a loud eight-voice mix above the 15-bit fold" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    let v: u64 = 0
+    while v < 8 {
+        d.regs[v * 16 + 0] = 0x7f
+        d.regs[v * 16 + 1] = 0x7f
+        d.regs[v * 16 + 2] = 0x00
+        d.regs[v * 16 + 3] = 0x08
+        d.regs[v * 16 + 4] = 0
+        d.regs[v * 16 + 5] = 0
+        d.regs[v * 16 + 7] = 0x7f
+        v += 1
+    }
+    d.regs[0x6d] = 0x60
+    d.regs[0x7d] = 1
+    d.regs[0x4d] = 0xff
+    d.regs[0x0d] = 0
+    d.regs[0x6c] = 0x00
+    d.write(0x4c, 0xff)
+    let n: u64 = 0
+    let saw_loud = false
+    while n < 64 {
+        let pair = d.sample(mut aram)
+        let slot: u64 = 0x6000 + ((n % 512) * 4)
+        let stored = (aram[slot].to_u16() | (aram[slot + 1].to_u16() << 8)).to_i16().to_i32()
+        assert (stored & 1) == 0
+        let decoded = stored >> 1
+        // Eight voices sum past the 15-bit echo range. The stored sample must
+        // keep that magnitude. A << 1 overflow folds it back under 16384.
+        if decoded > 16383 || decoded < -16383 { saw_loud = true }
+        let _ = pair
+        n += 1
+    }
+    assert saw_loud
+}
+
+test "eight full-volume voices clamp instead of wrapping past i16" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    let v: u64 = 0
+    while v < 8 {
+        d.regs[v * 16 + 0] = 0x7f
+        d.regs[v * 16 + 1] = 0x7f
+        d.regs[v * 16 + 2] = 0x00
+        d.regs[v * 16 + 3] = 0x08
+        d.regs[v * 16 + 4] = 0
+        d.regs[v * 16 + 5] = 0
+        d.regs[v * 16 + 7] = 0x7f
+        v += 1
+    }
+    d.write(0x4c, 0xff)
+    let samples = run_samples(mut d, mut aram, 256)
+    assert peak_of(samples) > 20000
+    assert peak_of(samples) <= 32767
+    assert max_jump(samples, 1) < 40000
+}
+
+test "NON noise stays bipolar and a voice without NON stays tonal" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    d.regs[0x6c] = 0x1f
+    d.regs[0x3d] = 0x00
+    d.write(0x4c, 1)
+    let tonal = run_samples(mut d, mut aram, 256)
+    assert jump_count(tonal, 6000) == 0
+    d.regs[0x3d] = 0x01
+    let noisy = run_samples(mut d, mut aram, 256)
+    let saw_pos = false
+    let saw_neg = false
+    let i: u64 = 0
+    while i < noisy.len() {
+        if noisy[i] > 100 { saw_pos = true }
+        if noisy[i] < -100 { saw_neg = true }
+        i += 1
+    }
+    assert saw_pos
+    assert saw_neg
+}
+
+test "PMON on voice 1 keeps a two-voice tone inside i16" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    d.regs[0x10] = 0x7f
+    d.regs[0x11] = 0x7f
+    d.regs[0x12] = 0x00
+    d.regs[0x13] = 0x08
+    d.regs[0x14] = 0
+    d.regs[0x15] = 0
+    d.regs[0x17] = 0x7f
+    d.regs[0x2d] = 0x02
+    d.write(0x4c, 0x03)
+    let samples = run_samples(mut d, mut aram, 256)
+    assert peak_of(samples) > 1000
+    assert peak_of(samples) <= 32767
+    assert max_jump(samples, 1) < 20000
+}
+
+test "echo writes stay inside the ESA buffer and spare a marker past EDL" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    d.regs[0x6d] = 0x60
+    d.regs[0x7d] = 1
+    d.regs[0x4d] = 0x01
+    d.regs[0x6c] = 0x00
+    // EDL=1 is 512 samples * 4 bytes = 2048 bytes, so $6800 is the first byte past the buffer.
+    aram[0x6800] = 0x5a
+    d.write(0x4c, 1)
+    let n: u64 = 0
+    while n < 800 {
+        let _ = d.sample(mut aram)
+        n += 1
+    }
+    assert aram[0x6800] == 0x5a
+}
+
+test "echo buffer wraps at the top of ARAM" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    fill_tone_brr(mut aram)
+    d.regs[0x6d] = 0xff
+    d.regs[0x7d] = 1
+    d.regs[0x4d] = 0x01
+    d.regs[0x6c] = 0x00
+    // $FF00 + 2048 wraps to $0700. $0800 sits past the wrapped buffer.
+    aram[0x0800] = 0x5a
+    aram[0x0100] = 0x11
+    d.write(0x4c, 1)
+    let n: u64 = 0
+    while n < 800 {
+        let _ = d.sample(mut aram)
+        n += 1
+    }
+    assert aram[0x0800] == 0x5a
+    assert aram[0x0100] != 0x11
 }
 
 test "cartridge SRAM write sets dirty and load_sram restores bytes" {

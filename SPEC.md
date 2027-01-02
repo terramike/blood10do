@@ -45,6 +45,10 @@ The wasm module exports memory plus these functions:
 | `snes_framebuffer_len` | Framebuffer length in bytes. Phase 0 length is 256 * 224 * 4. |
 | `snes_audio_ptr` | Byte offset of the audio buffer. |
 | `snes_audio_len` | Audio buffer length in bytes. Phase 0 is a silent interleaved stereo i16 block. |
+| `snes_dsp_log_enable` | Start or stop recording S-DSP register writes as `(register, value)` byte pairs. |
+| `snes_dsp_log_clear` | Drop the recorded S-DSP write log. |
+| `snes_dsp_log_ptr` | Byte offset of the S-DSP write log. Zero when the log is empty. |
+| `snes_dsp_log_len` | S-DSP write log length in bytes. |
 | `snes_set_input` | Set the host input bitmask for the next frame. |
 | `snes_sram_ptr` | Byte offset of the SRAM buffer. |
 | `snes_sram_len` | SRAM length in bytes. Zero when the loaded cartridge has no SRAM. |
@@ -127,6 +131,8 @@ A passing sample is evidence. A passing sample is not a proof of cycle accuracy.
 **Phase 3.** Clean-room SPC700, S-DSP, live CPU/APU ports, 32 kHz stereo output, browser AudioWorklet playback, and cartridge SRAM persistence through IndexedDB and raw `.srm` files. Run `SingleStepTests/spc700`. Cycle-accurate DSP pipeline timing and LakeSnes oracle compares remain later work.
 
 APU time is paid in SPC cycles. `Machine.step_apu` converts CPU cycles with the NTSC ratio 17088/47160, then runs SPC700 instructions until that many SPC cycles have elapsed. A taken SPC700 branch ticks those extra cycles through the DSP. Each NTSC frame emits 534 stereo samples at 32 kHz, or 533 when an instruction overshoots the frame budget and the leftover cycle is carried as lag.
+
+Echo RAM stores a 15-bit sample left-aligned in 16 bits. The mixer result is clamped, the low bit is dropped, and the word is written as-is. Reading shifts that word right by one. Echo feedback, the 8-tap FIR, eight-voice mix clamping, noise, and pitch modulation are covered by synthetic DSP tests. `tools/audio_diag.mjs <rom> --wav out.wav --frames N` writes a 32 kHz stereo WAV and a per-register DSP write log for a local ROM.
 
 **Phase 4.** Polished static shell, packed `dist/` and standalone HTML, GitHub Actions CI, and a Pages deploy workflow. SanguineOS embed later, same wasm bytes, same C-ABI.
 
