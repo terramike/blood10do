@@ -653,6 +653,25 @@ priv fn clamp15(v: i32) -> i32 {
     let c = clamp16(v)
     (c >> 1) << 1
 }
+
+/// Arithmetic right shift. Blood `>>` on a negative i32 is not relied on here.
+priv fn wrap15(v: i32) -> i32 {
+    let u = v.to_u32() & 0x7fff
+    if (u & 0x4000) != 0 { (u | 0xffff8000).to_i32() } else { u.to_i32() }
+}
+
+@overflow(wrap)
+priv fn asr(v: i32, n: u32) -> i32 {
+    if n == 0 { return v }
+    let u = v.to_u32()
+    let shifted = u >> n
+    if v < 0 {
+        let fill = 0xffffffff << (32 - n)
+        (shifted | fill).to_i32()
+    } else {
+        shifted.to_i32()
+    }
+}
 @overflow(wrap)
 priv fn sext8(v: u8) -> i32 {
     if (v & 0x80) != 0 { v.to_i32() - 256 } else { v.to_i32() }
@@ -736,11 +755,11 @@ priv fn Dsp.interp_voice(d: Dsp, vi: u64) -> i32 {
     let s1 = d.voices[vi].buf[(base + i + 1) % 12].to_i32()
     let s2 = d.voices[vi].buf[(base + i + 2) % 12].to_i32()
     let s3 = d.voices[vi].buf[(base + i + 3) % 12].to_i32()
-    let o = (gauss(255 - frac) * s0) >> 11
-    let o = o + ((gauss(511 - frac) * s1) >> 11)
-    let o = o + ((gauss(256 + frac) * s2) >> 11)
-    let wrapped = ((o & 0x7fff) ^ 0x4000) - 0x4000
-    let last = wrapped + ((gauss(frac) * s3) >> 11)
+    let o = asr(gauss(255 - frac) * s0, 11)
+    let o = o + asr(gauss(511 - frac) * s1, 11)
+    let o = o + asr(gauss(256 + frac) * s2, 11)
+    let wrapped = wrap15(o)
+    let last = wrapped + asr(gauss(frac) * s3, 11)
     clamp16(last)
 }
 
@@ -788,8 +807,9 @@ priv fn Dsp.advance_brr(mut d: Dsp, vi: u64, mut aram: Vec<u8>) {
     d.voices[vi].interp = if next > 0x7fff { 0x7fff } else { next.to_u16() }
     while d.voices[vi].interp >= 0x4000 {
         d.voices[vi].interp = d.voices[vi].interp - 0x4000
-        d.voices[vi].buf_pos = (d.voices[vi].buf_pos + 4) % 12
+        // Decode into the oldest group, then rotate the ring forward.
         d.decode_group(vi, mut aram)
+        d.voices[vi].buf_pos = (d.voices[vi].buf_pos + 4) % 12
     }
 }
 
@@ -920,9 +940,8 @@ pub fn Dsp.sample(mut d: Dsp, mut aram: Vec<u8>) -> (i16, i16) {
         if d.voices[vi].kon_delay > 0 {
             d.voices[vi].kon_delay = d.voices[vi].kon_delay - 1
             if d.voices[vi].kon_delay == 2 || d.voices[vi].kon_delay == 1 || d.voices[vi].kon_delay == 0 {
-                if d.voices[vi].kon_delay < 3 {
-                    d.decode_group(vi, mut aram)
-                }
+                d.decode_group(vi, mut aram)
+                d.voices[vi].buf_pos = (d.voices[vi].buf_pos + 4) % 12
             }
             d.voices[vi].out = 0
             d.regs[vi * 16 + 8] = 0
@@ -931,11 +950,12 @@ pub fn Dsp.sample(mut d: Dsp, mut aram: Vec<u8>) -> (i16, i16) {
             d.advance_brr(vi, mut aram)
             d.update_env(vi)
             let raw = if (d.regs[0x3d] & (1u8 << vi.to_u8())) != 0 {
-                d.noise.to_i32()
+                // 15-bit LFSR output is left-shifted so bit 14 becomes the sign bit.
+                ((d.noise.to_u16() << 1).to_i16()).to_i32()
             } else {
                 d.interp_voice(vi)
             }
-            let voiced = (raw * d.voices[vi].env) >> 11
+            let voiced = asr(raw * d.voices[vi].env, 11)
             d.voices[vi].out = clamp16(voiced).to_i16()
             d.regs[vi * 16 + 8] = ((d.voices[vi].env >> 4) & 0x7f).to_u8()
             d.regs[vi * 16 + 9] = (d.voices[vi].out >> 8).to_u8()
@@ -985,6 +1005,11 @@ pub fn Dsp.sample(mut d: Dsp, mut aram: Vec<u8>) -> (i16, i16) {
     d.echo_idx = d.echo_idx + 1
     if d.echo_idx >= d.echo_len { d.echo_idx = 0 }
     (d.last_l, d.last_r)
+}
+
+/// Interpolate voice 0 for unit tests.
+pub fn Dsp.test_interp(d: Dsp, vi: u64) -> i32 {
+    d.interp_voice(vi)
 }
 
 /// Decode one BRR group in isolation for unit tests.

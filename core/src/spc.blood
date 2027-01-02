@@ -255,7 +255,8 @@ priv fn Apu.branch(mut a: Apu, take: bool) {
     let off = a.fetch8()
     if take {
         a.pc = a.rel(off)
-        a.cycles = add64(a.cycles, 2)
+        // Taken branches cost two extra cycles that must tick timers and the DSP.
+        a.spend(2)
     }
 }
 
@@ -517,6 +518,13 @@ pub fn Apu.run_cycles(mut a: Apu, n: u64) {
     while a.cycles < target {
         a.step()
     }
+}
+
+@overflow(wrap)
+pub fn Apu.step_cycles(mut a: Apu) -> u64 {
+    let before = a.cycles
+    a.step()
+    a.cycles - before
 }
 
 pub fn Apu.boot_ready(mut a: Apu) {

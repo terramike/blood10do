@@ -50,6 +50,7 @@ node --check host/audio-worklet.js
 ./tools/build.sh
 python3 tools/check_wasm_imports.py build/blood10do.wasm
 node tools/smoke.mjs
+node tools/audio_test.mjs
 ```
 
 `./tools/build.sh` writes `build/blood10do.wasm`, copies it next to `host/`, and packs `dist/` through `tools/pack.py`.
