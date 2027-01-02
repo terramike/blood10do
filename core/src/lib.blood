@@ -37,6 +37,7 @@ pub struct Machine {
     pub cpu: Cpu
     pub running: bool
     pub apu_debt: u64
+    pub apu_lag: u64
 }
 
 pub fn Machine.new() -> Machine {
@@ -54,6 +55,7 @@ pub fn Machine.new() -> Machine {
         cpu: Cpu.new(),
         running: false,
         apu_debt: 0,
+        apu_lag: 0,
     }
 }
 
@@ -65,6 +67,7 @@ priv fn Machine.reset_runtime(mut m: Machine) {
     m.cpu.reset(mut m.bus)
     m.bus.io.set_input(m.input)
     m.apu_debt = 0
+    m.apu_lag = 0
     m.running = m.cart.supported
 }
 
@@ -241,10 +244,22 @@ priv fn Machine.run_snes_frame(mut m: Machine) {
 @overflow(wrap)
 priv fn Machine.step_apu(mut m: Machine, cpu_delta: u64) {
     m.apu_debt = m.apu_debt + cpu_delta * SPC_CYCLES_PER_FRAME
-    while m.apu_debt >= CPU_CYCLES_PER_FRAME {
-        m.bus.apu.step()
-        m.apu_debt = m.apu_debt - CPU_CYCLES_PER_FRAME
+    let owed = m.apu_debt / CPU_CYCLES_PER_FRAME
+    m.apu_debt = m.apu_debt - owed * CPU_CYCLES_PER_FRAME
+    let run = if owed > m.apu_lag { owed - m.apu_lag } else { 0 }
+    if owed >= m.apu_lag {
+        m.apu_lag = 0
+    } else {
+        m.apu_lag = m.apu_lag - owed
     }
+    if run == 0 { return }
+    let start = m.bus.apu.cycles
+    let target = start + run
+    while m.bus.apu.cycles < target {
+        m.bus.apu.step()
+    }
+    let ran = m.bus.apu.cycles - start
+    if ran > run { m.apu_lag = m.apu_lag + (ran - run) }
 }
 
 /// Advance one frame. A supported ROM runs 262 NTSC scanlines and writes the

@@ -68,6 +68,9 @@ jobs:
       - name: Node ABI smoke
         run: node tools/smoke.mjs
 
+      - name: Audio tone regression
+        run: node tools/audio_test.mjs
+
       - name: Upload dist for Pages
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-pages-artifact@v3

@@ -126,6 +126,8 @@ A passing sample is evidence. A passing sample is not a proof of cycle accuracy.
 
 **Phase 3.** Clean-room SPC700, S-DSP, live CPU/APU ports, 32 kHz stereo output, browser AudioWorklet playback, and cartridge SRAM persistence through IndexedDB and raw `.srm` files. Run `SingleStepTests/spc700`. Cycle-accurate DSP pipeline timing and LakeSnes oracle compares remain later work.
 
+APU time is paid in SPC cycles. `Machine.step_apu` converts CPU cycles with the NTSC ratio 17088/47160, then runs SPC700 instructions until that many SPC cycles have elapsed. A taken SPC700 branch ticks those extra cycles through the DSP. Each NTSC frame emits 534 stereo samples at 32 kHz, or 533 when an instruction overshoots the frame budget and the leftover cycle is carried as lag.
+
 **Phase 4.** Polished static shell, packed `dist/` and standalone HTML, GitHub Actions CI, and a Pages deploy workflow. SanguineOS embed later, same wasm bytes, same C-ABI.
 
 ## Out of scope for v1

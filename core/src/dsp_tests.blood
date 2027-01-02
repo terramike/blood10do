@@ -98,6 +98,318 @@ test "S-DSP echo FIR mixes a delayed sample" {
     assert pair.0 != 0 || pair.1 != 0
 }
 
+priv fn setup_voice0(mut d: Dsp, mut aram: Vec<u8>, pitch_hi: u8) {
+    d.regs[0x6c] = 0x20
+    d.regs[0x0c] = 0x7f
+    d.regs[0x1c] = 0x7f
+    d.regs[0x00] = 0x7f
+    d.regs[0x01] = 0x7f
+    d.regs[0x02] = 0x00
+    d.regs[0x03] = pitch_hi
+    d.regs[0x04] = 0
+    d.regs[0x05] = 0x00
+    d.regs[0x07] = 0x7f
+    d.regs[0x5d] = 0x04
+    aram[0x0400] = 0x00
+    aram[0x0401] = 0x03
+    aram[0x0402] = 0x00
+    aram[0x0403] = 0x03
+}
+
+test "asr preserves negative values" {
+    assert asr(-2048, 11) == -1
+    assert asr(-16384 * 1024, 11) == -8192
+}
+
+test "Gaussian interpolation keeps a constant negative sample negative" {
+    let d = Dsp.new()
+    let i: u64 = 0
+    while i < 12 {
+        d.voices[0].buf[i] = -8192
+        i += 1
+    }
+    d.voices[0].buf_pos = 0
+    d.voices[0].interp = 0
+    let g = d.test_interp(0)
+    assert g < 0
+    assert g > -20000
+}
+
+test "wrap15 sign-extends negative sums" {
+    assert wrap15(100) == 100
+    assert wrap15(-100) == -100
+    assert wrap15(-16384) == -16384
+}
+
+test "S-DSP BRR filter 0 decodes negative nibbles" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    aram[0x0300] = 0xc3
+    let i: u64 = 1
+    while i < 9 {
+        aram[0x0300 + i] = 0x88
+        i += 1
+    }
+    let buf = d.test_decode(mut aram, 0x0300)
+    assert buf[0] == -16384
+    assert buf[1] == buf[0]
+}
+
+test "S-DSP BRR filter 0 decodes moderate negative nibbles" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    aram[0x0300] = 0xc3
+    let i: u64 = 1
+    while i < 9 {
+        aram[0x0300 + i] = 0xcc
+        i += 1
+    }
+    let buf = d.test_decode(mut aram, 0x0300)
+    assert buf[0] == -8192
+}
+
+test "S-DSP looping negative BRR stays negative" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x10)
+    aram[0x0300] = 0xc3
+    let i: u64 = 1
+    while i < 9 {
+        aram[0x0300 + i] = 0xcc
+        i += 1
+    }
+    d.write(0x4c, 1)
+    let n: u64 = 0
+    while n < 16 {
+        let _ = d.sample(mut aram)
+        n += 1
+    }
+    let hold: u64 = 0
+    n = 0
+    while n < 32 {
+        let pair = d.sample(mut aram)
+        if pair.0 < -2000 { hold += 1 }
+        n += 1
+    }
+    assert d.voices[0].brr_addr == 0x0300 || d.voices[0].brr_addr == 0x0309
+    assert d.voices[0].header == 0xc3
+    assert d.voices[0].buf[0] == -8192
+    assert d.voices[0].out < 0
+    assert hold >= 24
+}
+
+test "APU debt paid in SPC cycles tracks about 17088 cycles" {
+    let a = Apu.new()
+    a.reset()
+    a.boot_ready()
+    let start = a.cycles
+    let debt: u64 = 0
+    let lag: u64 = 0
+    let cpu: u64 = 0
+    while cpu < 47160 {
+        debt = debt + 17088
+        let owed = debt / 47160
+        debt = debt - owed * 47160
+        let run = if owed > lag { owed - lag } else { 0 }
+        if owed >= lag { lag = 0 } else { lag = lag - owed }
+        if run > 0 {
+            let slice = a.cycles
+            let target = slice + run
+            while a.cycles < target {
+                a.step()
+            }
+            let ran = a.cycles - slice
+            if ran > run { lag = lag + (ran - run) }
+        }
+        cpu += 1
+    }
+    let delta = a.cycles - start
+    assert delta >= 16000
+    assert delta <= 19000
+}
+
+test "32 SPC ticks emit one DSP sample" {
+    let a = Apu.new()
+    a.begin_frame()
+    let i: u64 = 0
+    while i < 32 {
+        a.tick_one()
+        i += 1
+    }
+    assert a.cycles == 32
+    assert a.frame_samples == 1
+}
+
+test "17088 SPC cycles emit 534 DSP samples" {
+    let a = Apu.new()
+    a.reset()
+    a.begin_frame()
+    let start = a.cycles
+    a.run_cycles(17088)
+    assert a.cycles - start >= 17088
+    assert a.frame_samples >= 533
+    assert a.frame_samples <= 536
+}
+
+test "SPC700 step_cycles reports NOP length" {
+    let a = Apu.flat_ram()
+    a.pc = 0
+    a.aram[0] = 0
+    let n = a.step_cycles()
+    assert n == 2
+}
+
+test "S-DSP KON fills the 12-sample BRR interpolation buffer" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x10)
+    aram[0x0300] = 0xc3
+    let i: u64 = 1
+    while i < 9 {
+        aram[0x0300 + i] = 0x77
+        i += 1
+    }
+    d.write(0x4c, 1)
+    let n: u64 = 0
+    while n < 8 {
+        let _ = d.sample(mut aram)
+        n += 1
+    }
+    let filled: u64 = 0
+    let k: u64 = 0
+    while k < 12 {
+        if d.voices[0].buf[k] != 0 { filled += 1 }
+        k += 1
+    }
+    assert filled == 12
+}
+
+test "S-DSP square BRR holds a negative plateau instead of hissing" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    setup_voice0(mut d, mut aram, 0x08)
+    // 16 samples of +3, then 16 samples of -4, looping. Pitch $0800 is 500 Hz.
+    aram[0x0300] = 0xc0
+    let i: u64 = 1
+    while i < 9 {
+        aram[0x0300 + i] = 0x33
+        i += 1
+    }
+    aram[0x0309] = 0xc3
+    i = 1
+    while i < 9 {
+        aram[0x0309 + i] = 0xcc
+        i += 1
+    }
+    d.write(0x4c, 1)
+    let n: u64 = 0
+    while n < 32 {
+        let _ = d.sample(mut aram)
+        n += 1
+    }
+    let best_neg: u64 = 0
+    let run: u64 = 0
+    let flips: u64 = 0
+    let prev_neg = false
+    n = 0
+    while n < 128 {
+        let pair = d.sample(mut aram)
+        let neg = pair.0 < -2000
+        if neg {
+            run += 1
+            if run > best_neg { best_neg = run }
+        } else {
+            run = 0
+        }
+        if n > 0 && neg != prev_neg { flips += 1 }
+        prev_neg = neg
+        n += 1
+    }
+    // A 500 Hz square at 32 kHz holds each half for 32 samples. Nyquist hiss
+    // flips every sample and never holds a negative plateau.
+    assert best_neg >= 8
+    assert flips <= 20
+    let saw_buf_neg = false
+    let k: u64 = 0
+    while k < 12 {
+        if d.voices[0].buf[k] < 0 { saw_buf_neg = true }
+        k += 1
+    }
+    assert saw_buf_neg
+}
+
+test "S-DSP noise LFSR produces bipolar output" {
+    let d = Dsp.new()
+    let aram = Vec.filled<u8>(65536, 0)
+    d.regs[0x6c] = 0x1f
+    d.regs[0x3d] = 0x01
+    d.regs[0x0c] = 0x7f
+    d.regs[0x1c] = 0x7f
+    d.regs[0x00] = 0x7f
+    d.regs[0x01] = 0x7f
+    d.regs[0x07] = 0x7f
+    d.regs[0x05] = 0x00
+    d.write(0x4c, 1)
+    let saw_pos = false
+    let saw_neg = false
+    let n: u64 = 0
+    while n < 256 {
+        let pair = d.sample(mut aram)
+        if pair.0 > 100 { saw_pos = true }
+        if pair.0 < -100 { saw_neg = true }
+        n += 1
+    }
+    assert saw_pos
+    assert saw_neg
+}
+
+test "NTSC frame emits about 534 DSP samples and 17088 SPC cycles" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let i: u64 = 0
+    while i < 21 {
+        rom[0x7fc0 + i] = if i == 0 { 'A' } else { ' ' }
+        i += 1
+    }
+    rom[0x7fd5] = 0x20
+    rom[0x7fd6] = 0
+    rom[0x7fd7] = 8
+    rom[0x7fdc] = 0xff
+    rom[0x7fdd] = 0xff
+    rom[0x7ffc] = 0x00
+    rom[0x7ffd] = 0x80
+    rom[0] = 0x78
+    rom[1] = 0x80
+    rom[2] = 0xfe
+    let m = Machine.new()
+    assert m.load_rom(rom.view_of()) == LOAD_OK
+    m.run_frame()
+    let before = m.bus.apu.cycles
+    let cpu_before = m.cpu.cycles
+    let step_before = m.bus.apu.cycles
+    m.bus.apu.step()
+    let step_delta = m.bus.apu.cycles - step_before
+    m.run_frame()
+    let delta = m.bus.apu.cycles - before
+    let cpu_delta = m.cpu.cycles - cpu_before
+    assert step_delta >= 2
+    assert cpu_delta >= 40000
+    assert cpu_delta <= 50000
+    assert delta >= 16000
+    assert delta <= 19000
+    assert m.audio.len() == AUDIO_LEN
+    let s1 = m.bus.apu.frame_samples
+    m.run_frame()
+    let s2 = m.bus.apu.frame_samples
+    m.run_frame()
+    let s3 = m.bus.apu.frame_samples
+    assert s1 >= 533
+    assert s2 >= 533
+    assert s3 >= 533
+    assert s1 <= 534
+    assert s2 <= 534
+    assert s3 <= 534
+}
+
 test "cartridge SRAM write sets dirty and load_sram restores bytes" {
     let rom = Vec.filled<u8>(0x8000, 0)
     let i: u64 = 0
